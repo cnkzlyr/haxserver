@@ -22,27 +22,42 @@
 
 ---
 
-## 🚀 Termux & Linux Başlatma
+## 🚀 Başlatma Rehberi (Windows, Linux & Termux)
 
-### 1. Yöntem: Python ile Başlatma (Termux Destekli)
+### 🪟 Windows'ta Başlatma
+Google Chrome, Microsoft Edge veya Brave tarayıcısının kurulu olması yeterlidir (Sistem tarafından otomatik tespit edilir).
 
-```bash
-cd ~/haxserver
-python3 start_server.py
+1. İster **`start_server.bat`** dosyasına çift tıklayın, ister Komut İstemi (CMD) / PowerShell üzerinden çalıştırın:
+```cmd
+python start_server.py
 ```
-*(Token istediğinde telefonunuzun tarayıcısından [https://www.haxball.com/headlesstoken](https://www.haxball.com/headlesstoken) linkine girip tokeni kopyalayın ve terminale yapıştırın).*
+*(Token istediğinde tarayıcınızda token sayfası otomatik olarak açılır; 'Ben robot değilim' onayını yapıp aldığınız tokeni terminale yapıştırın ve Enter'a basın).*
 
-Veya tokeninizi doğrudan argüman olarak verebilirsiniz:
-```bash
-python3 start_server.py <BURAYA_TOKENINIZI_YAPISTIRIN>
+Veya tokeninizi doğrudan parametre olarak verebilirsiniz:
+```cmd
+python start_server.py <TOKENINIZ>
 ```
 
 ---
 
-### 2. Yöntem: Manuel Tarayıcı Konsolu (Standalone)
+### 🐧 Termux & Linux'ta Başlatma
+
+#### 1. Yöntem: Python ile Otomatik Başlatma
+```bash
+python3 start_server.py
+```
+Veya:
+```bash
+python3 start_server.py <BURAYA_TOKENINIZI_YAPISTIRIN>
+```
+*(Termux'ta Chromium yoksa `pkg update && pkg install chromium` komutu ile yükleyebilirsiniz).*
+
+---
+
+### 🌐 2. Yöntem: Manuel Tarayıcı Konsolu (Standalone)
 1. Tarayıcınızda [Haxball Headless](https://www.haxball.com/headless) sayfasını açın.
 2. [Haxball Token Al](https://www.haxball.com/headlesstoken) sayfasından tokeninizi alın.
-3. [bot_script.js](file:///data/data/com.termux/files/home/haxserver/bot_script.js) dosyasındaki `BURAYA_ALDIĞINIZ_TOKENI_YAPIŞTIRIN` yerine tokeninizi yapıştırın.
+3. [bot_script.js](file:///home/antigravity/cnkzlyr/haxserver/bot_script.js) dosyasındaki `BURAYA_ALDIĞINIZ_TOKENI_YAPIŞTIRIN` yerine tokeninizi yapıştırın.
 4. Headless sekmesinde `F12` tuşuna basıp (veya İncele -> Konsol) tüm kodu yapıştırıp `Enter`'a basın.
 
 ---

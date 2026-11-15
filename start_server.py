@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-🥩 KÖFTECİ YUSUF FUTSAL - TERMUX & LINUX HEADLESS HOST 🥩
+🥩 KÖFTECİ YUSUF FUTSAL - MULTI-PLATFORM HEADLESS HOST 🥩
+- Windows, Linux & Termux Tam Desteği
+- Otomatik Chromium / Google Chrome / Microsoft Edge / Brave Tespiti
 - Orijinal UZY Futsal 1v1 - 5v5 Dinamik Harita Ölçekleme (%100 Dana Eti Garantili)
-- Otomatik Chromium/Chrome Tespiti & Termux Desteği
 - Şov Kutlama Animasyonları & Hız Radarı (km/h)
 - Direk Titremesi ve Ses Efektleri
 - Altın Gol (Uzatma) & MVP Ödülü
@@ -20,25 +21,169 @@ import struct
 import shutil
 import subprocess
 import urllib.request
+import webbrowser
+
+if sys.platform == "win32":
+    # Windows konsolunda UTF-8 / emoji desteği
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+    except Exception:
+        pass
+else:
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+        sys.stderr.reconfigure(line_buffering=True)
+    except Exception:
+        pass
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 MAPS_FILE = os.path.join(SCRIPT_DIR, "scaled_maps.json")
 
 def find_browser():
+    # 0. Kullanıcı özel bir yol tanımlamışsa (Ortam değişkeni)
+    for env_var in ("CHROME_PATH", "BROWSER_PATH", "HAXBALL_BROWSER"):
+        custom_path = os.environ.get(env_var)
+        if custom_path and os.path.isfile(custom_path):
+            return custom_path
+
+    # 1. Windows Tespiti
+    if sys.platform == "win32":
+        # Windows Registry'den kontrol (En güvenilir yöntem)
+        try:
+            import winreg
+            app_paths = [
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe",
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\brave.exe",
+            ]
+            for subkey in app_paths:
+                for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                    try:
+                        with winreg.OpenKey(root, subkey) as key:
+                            val, _ = winreg.QueryValueEx(key, "")
+                            if val and os.path.isfile(val):
+                                return val
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+
+        # Windows Bilinen Dosya Yolları
+        env_dirs = [
+            os.environ.get("LOCALAPPDATA"),
+            os.environ.get("PROGRAMFILES"),
+            os.environ.get("PROGRAMFILES(X86)"),
+            os.environ.get("ProgramW6432"),
+            r"C:\Program Files",
+            r"C:\Program Files (x86)",
+            r"D:\Program Files",
+            r"D:\Program Files (x86)",
+        ]
+        browser_rel_paths = [
+            r"Google\Chrome\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"Chromium\Application\chrome.exe",
+            r"Programs\Opera\launcher.exe",
+            r"Programs\Opera GX\launcher.exe",
+            r"Vivaldi\Application\vivaldi.exe",
+        ]
+        for base in env_dirs:
+            if not base:
+                continue
+            for rel in browser_rel_paths:
+                full_path = os.path.join(base, rel)
+                if os.path.isfile(full_path):
+                    return full_path
+
+        # Windows PATH Komutları
+        win_candidates = [
+            "chrome.exe",
+            "chrome",
+            "msedge.exe",
+            "msedge",
+            "brave.exe",
+            "brave",
+            "chromium.exe",
+            "chromium",
+        ]
+        for c in win_candidates:
+            p = shutil.which(c)
+            if p:
+                return p
+
+    # 2. macOS Tespiti
+    if sys.platform == "darwin":
+        mac_paths = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            os.path.expanduser("~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        ]
+        for mp in mac_paths:
+            if os.path.isfile(mp) and os.access(mp, os.X_OK):
+                return mp
+
+    # 3. Linux / Termux / PATH Tespiti
     candidates = [
         "chromium-browser",
         "chromium",
         "google-chrome",
         "google-chrome-stable",
+        "brave-browser",
+        "microsoft-edge-stable",
+        "microsoft-edge",
+        # Termux yolları
         "/data/data/com.termux/files/usr/bin/chromium-browser",
         "/data/data/com.termux/files/usr/bin/chromium",
-        "/data/data/com.termux/files/usr/bin/google-chrome"
+        "/data/data/com.termux/files/usr/bin/google-chrome",
+        # Linux genel yolları
+        "/usr/bin/chromium-browser",
+        "/usr/bin/chromium",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/snap/bin/chromium",
     ]
     for c in candidates:
-        p = shutil.which(c)
-        if p:
-            return p
+        if os.path.isabs(c):
+            if os.path.isfile(c) and os.access(c, os.X_OK):
+                return c
+        else:
+            p = shutil.which(c)
+            if p:
+                return p
+
     return None
+
+def find_available_port(preferred=9222):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(('127.0.0.1', preferred))
+            return preferred
+        except OSError:
+            s.bind(('127.0.0.1', 0))
+            return s.getsockname()[1]
+
+def stop_process(proc):
+    if not proc:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
 
 def make_ws_frame(msg):
     data = msg.encode('utf-8')
@@ -96,8 +241,23 @@ def main():
 
     browser = find_browser()
     if not browser:
-        print("❌ HATA: Sistemde Chromium veya Chrome tarayıcısı bulunamadı!")
-        print("Lütfen Termux'ta şu komutla yükleyin: pkg install chromium")
+        print("\n" + "=" * 65)
+        print("❌ HATA: Sistemde Chromium, Google Chrome veya Edge bulunamadı!")
+        print("=" * 65)
+        if sys.platform == "win32":
+            print("💡 Windows Çözümü:")
+            print("1. Google Chrome, Microsoft Edge veya Brave kurulu olduğundan emin olun.")
+            print("2. Eğer tarayıcınız farklı bir dizindeyse, komut isteminde belirtebilirsiniz:")
+            print('   set CHROME_PATH="C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"')
+            print("   python start_server.py")
+        elif "/data/data/com.termux" in os.environ.get("PREFIX", "") or os.path.exists("/data/data/com.termux"):
+            print("💡 Termux Çözümü: Chromium tarayıcısını yüklemek için:")
+            print("   pkg update && pkg install chromium")
+        else:
+            print("💡 Linux Çözümü:")
+            print("   Ubuntu/Debian: sudo apt update && sudo apt install -y chromium-browser veya google-chrome-stable")
+            print("   Arch: sudo pacman -S chromium")
+            print("   Fedora: sudo dnf install chromium")
         return
 
     print(f"✅ Tarayıcı Bulundu: {browser}")
@@ -116,13 +276,20 @@ def main():
         print("1. Tarayıcınızda açın: https://www.haxball.com/headlesstoken")
         print("2. 'Ben robot değilim' onayını tamamlayıp tokeni alın.")
         
-        # Termux'ta linki otomatik açmayı dene
-        if shutil.which("termux-open-url"):
+        # Tarayıcıda token sayfasını otomatik açmayı dene
+        opened = False
+        try:
+            opened = webbrowser.open("https://www.haxball.com/headlesstoken")
+        except Exception:
+            pass
+        if not opened and shutil.which("termux-open-url"):
             try:
                 subprocess.run(["termux-open-url", "https://www.haxball.com/headlesstoken"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                print("📱 (Tarayıcınızda token sayfası otomatik olarak açıldı!)")
+                opened = True
             except Exception:
                 pass
+        if opened:
+            print("🌐 (Tarayıcınızda token sayfası otomatik olarak açıldı!)")
 
         try:
             user_input = input("\n👉 Aldığınız Tokeni buraya yapıştırıp Enter'a basın: ").strip()
@@ -138,8 +305,8 @@ def main():
 
     print(f"\n✅ Token Kabul Edildi: {token[:16]}...")
 
-    port = 9222
-    user_data_dir = os.path.expanduser("~/.haxball_chrome_profile")
+    port = find_available_port(9222)
+    user_data_dir = os.path.abspath(os.path.expanduser("~/.haxball_chrome_profile"))
     os.makedirs(user_data_dir, exist_ok=True)
 
     print("\n[1/2] Chromium Arka Planda Başlatılıyor...")
@@ -152,17 +319,22 @@ def main():
         "--disable-gpu",
         "--no-first-run",
         "--no-default-browser-check",
+        "--remote-allow-origins=*",
         "--disable-features=WebRtcHideLocalIpsWithMdns",
         "https://www.haxball.com/headless"
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(2.5)
+    time.sleep(2)
+
+    if proc.poll() is not None:
+        print(f"❌ Tarayıcı başlatılamadı! (Çıkış kodu: {proc.returncode})")
+        return
 
     print("[2/2] Köfteci Yusuf Futsal Odası Kuruluyor...")
     s = None
-    for attempt in range(15):
+    for attempt in range(25):
         try:
-            req = urllib.request.urlopen(f"http://127.0.0.1:{port}/json")
+            req = urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=2)
             targets = json.loads(req.read().decode('utf-8'))
             target = next((t for t in targets if "haxball.com" in t.get("url", "") and t.get("type") == "page"), None)
             if not target:
@@ -176,7 +348,7 @@ def main():
 
     if not s:
         print("❌ Chromium bağlantısı kurulamadı!")
-        proc.terminate()
+        stop_process(proc)
         return
 
     bot_file = os.path.join(SCRIPT_DIR, "bot_script.js")
@@ -202,7 +374,7 @@ def main():
 
     if not hb_ready:
         print("❌ HATA: HaxBall HBInit motoru zamanında yüklenemedi!")
-        proc.terminate()
+        stop_process(proc)
         return
 
     print("⚡ Bot komut dosyası yükleniyor...")
@@ -238,7 +410,12 @@ def main():
     except KeyboardInterrupt:
         print("\nSunucu kapatılıyor...")
     finally:
-        proc.terminate()
+        if s:
+            try:
+                s.close()
+            except Exception:
+                pass
+        stop_process(proc)
         print("Kapatıldı.")
 
 if __name__ == "__main__":
