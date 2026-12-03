@@ -1,0 +1,12 @@
+{
+  "roomName": "🥩 KÖFTECİ YUSUF ARENA (%100 DANA ETİ) [1v1 - 5v5]",
+  "maxPlayers": 16,
+  "public": true,
+  "password": null,
+  "adminPassword": "kofteciyusuf123",
+  "scoreLimit": 5,
+  "timeLimit": 3,
+  "argo": true,
+  "spiker": true,
+  "geo": null
+}

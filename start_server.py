@@ -1,422 +1,743 @@
 #!/usr/bin/env python3
 """
 🥩 KÖFTECİ YUSUF FUTSAL - MULTI-PLATFORM HEADLESS HOST 🥩
-- Windows, Linux & Termux Tam Desteği
-- Otomatik Chromium / Google Chrome / Microsoft Edge / Brave Tespiti
-- Orijinal UZY Futsal 1v1 - 5v5 Dinamik Harita Ölçekleme (%100 Dana Eti Garantili)
-- Şov Kutlama Animasyonları & Hız Radarı (km/h)
-- Direk Titremesi ve Ses Efektleri
-- Altın Gol (Uzatma) & MVP Ödülü
-- Kazanan Sahada Kalır (Winner-Stays) & AFK Koruması
-- En Ağır Halısaha Küfür ve Racon Sistemi
+
+- Windows, Linux, macOS & Termux
+- Hangi tarayıcı varsa onu kullanır: Google Chrome, Chromium, Edge, Brave,
+  Vivaldi veya Playwright'ın indirdiği Chromium. Biri açılmazsa sıradakini dener.
+- Her çalıştırmada temiz, geçici bir tarayıcı profili kullanır
+  (eski/takılı kalmış tarayıcı süreçleri yüzünden "Çıkış kodu: 0" hatası olmaz).
+- Oyuncu istatistiklerini ve kara listeyi stats.json dosyasına kaydeder.
+- Tarayıcı çökerse otomatik yeniden başlatır.
+
+Kullanım:
+    python start_server.py                # token sorar
+    python start_server.py <TOKEN>
+    HAXBALL_TOKEN=<TOKEN> python start_server.py
+    CHROME_PATH=/yol/chrome python start_server.py   # tarayıcıyı elle seç
 """
 
-import os
-import re
-import sys
-import time
+import glob
 import json
+import os
+import shutil
 import socket
 import struct
-import shutil
 import subprocess
+import sys
+import tempfile
+import time
 import urllib.request
 import webbrowser
 
 if sys.platform == "win32":
-    # Windows konsolunda UTF-8 / emoji desteği
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
         sys.stderr.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     except Exception:
         pass
+    try:
+        os.system("")  # Windows konsolunda ANSI renklerini etkinleştir
+    except Exception:
+        pass
 else:
     try:
         sys.stdout.reconfigure(line_buffering=True)
-        sys.stderr.reconfigure(line_buffering=True)
     except Exception:
         pass
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-MAPS_FILE = os.path.join(SCRIPT_DIR, "scaled_maps.json")
+BOT_FILE = os.path.join(SCRIPT_DIR, "bot_script.js")
+CONFIG_FILE = os.path.join(SCRIPT_DIR, "config.json")
+STATS_FILE = os.path.join(SCRIPT_DIR, "stats.json")
+PROFILE_PREFIX = "kofteci_haxball_profile_"
+HEADLESS_URL = "https://www.haxball.com/headless"
+TOKEN_URL = "https://www.haxball.com/headlesstoken"
+IS_TERMUX = "com.termux" in os.environ.get("PREFIX", "") or os.path.isdir("/data/data/com.termux")
 
-def find_browser():
-    # 0. Kullanıcı özel bir yol tanımlamışsa (Ortam değişkeni)
+
+def log(msg=""):
+    print(msg, flush=True)
+
+
+# =============================================================================
+# 🔍 TARAYICI TESPİTİ — ne varsa onu kullan
+# =============================================================================
+def _is_exe(path):
+    return bool(path) and os.path.isfile(path) and (sys.platform == "win32" or os.access(path, os.X_OK))
+
+
+def find_browsers():
+    """Bulunan tüm Chromium tabanlı tarayıcıları öncelik sırasıyla döndürür."""
+    found = []
+
+    def add(path):
+        if _is_exe(path):
+            real = os.path.normcase(os.path.realpath(path))
+            if real not in [os.path.normcase(os.path.realpath(f)) for f in found]:
+                found.append(path)
+
     for env_var in ("CHROME_PATH", "BROWSER_PATH", "HAXBALL_BROWSER"):
-        custom_path = os.environ.get(env_var)
-        if custom_path and os.path.isfile(custom_path):
-            return custom_path
+        add(os.environ.get(env_var, "").strip().strip('"'))
 
-    # 1. Windows Tespiti
     if sys.platform == "win32":
-        # Windows Registry'den kontrol (En güvenilir yöntem)
         try:
             import winreg
-            app_paths = [
-                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
-                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe",
-                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\brave.exe",
-            ]
-            for subkey in app_paths:
+            for exe in ("chrome.exe", "chromium.exe", "msedge.exe", "brave.exe", "vivaldi.exe"):
+                subkey = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths" + "\\" + exe
                 for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
                     try:
                         with winreg.OpenKey(root, subkey) as key:
                             val, _ = winreg.QueryValueEx(key, "")
-                            if val and os.path.isfile(val):
-                                return val
+                            add(val)
                     except OSError:
                         pass
         except Exception:
             pass
 
-        # Windows Bilinen Dosya Yolları
-        env_dirs = [
-            os.environ.get("LOCALAPPDATA"),
-            os.environ.get("PROGRAMFILES"),
-            os.environ.get("PROGRAMFILES(X86)"),
-            os.environ.get("ProgramW6432"),
-            r"C:\Program Files",
-            r"C:\Program Files (x86)",
-            r"D:\Program Files",
-            r"D:\Program Files (x86)",
-        ]
-        browser_rel_paths = [
+        bases = [os.environ.get(v) for v in ("PROGRAMFILES", "PROGRAMFILES(X86)", "ProgramW6432", "LOCALAPPDATA")]
+        bases += [r"C:\Program Files", r"C:\Program Files (x86)", r"D:\Program Files", r"D:\Program Files (x86)"]
+        rels = [
             r"Google\Chrome\Application\chrome.exe",
+            r"Google\Chrome Beta\Application\chrome.exe",
+            r"Chromium\Application\chrome.exe",
             r"Microsoft\Edge\Application\msedge.exe",
             r"BraveSoftware\Brave-Browser\Application\brave.exe",
-            r"Chromium\Application\chrome.exe",
-            r"Programs\Opera\launcher.exe",
-            r"Programs\Opera GX\launcher.exe",
             r"Vivaldi\Application\vivaldi.exe",
         ]
-        for base in env_dirs:
-            if not base:
-                continue
-            for rel in browser_rel_paths:
-                full_path = os.path.join(base, rel)
-                if os.path.isfile(full_path):
-                    return full_path
+        for base in bases:
+            if base:
+                for rel in rels:
+                    add(os.path.join(base, rel))
+        local = os.environ.get("LOCALAPPDATA", "")
+        if local:
+            for p in sorted(glob.glob(os.path.join(local, "ms-playwright", "chromium-*", "chrome-win*", "chrome.exe")), reverse=True):
+                add(p)
+        for c in ("chrome", "chromium", "msedge", "brave"):
+            add(shutil.which(c) or "")
 
-        # Windows PATH Komutları
-        win_candidates = [
-            "chrome.exe",
-            "chrome",
-            "msedge.exe",
-            "msedge",
-            "brave.exe",
-            "brave",
-            "chromium.exe",
-            "chromium",
-        ]
-        for c in win_candidates:
-            p = shutil.which(c)
-            if p:
-                return p
+    elif sys.platform == "darwin":
+        for name in ("Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser", "Vivaldi"):
+            for base in ("/Applications", os.path.expanduser("~/Applications")):
+                add(os.path.join(base, name + ".app", "Contents", "MacOS", name))
+        for p in sorted(glob.glob(os.path.expanduser("~/Library/Caches/ms-playwright/chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium")), reverse=True):
+            add(p)
 
-    # 2. macOS Tespiti
-    if sys.platform == "darwin":
-        mac_paths = [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-            os.path.expanduser("~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-        ]
-        for mp in mac_paths:
-            if os.path.isfile(mp) and os.access(mp, os.X_OK):
-                return mp
+    for c in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+              "microsoft-edge", "microsoft-edge-stable", "brave-browser", "vivaldi"):
+        add(shutil.which(c) or "")
+    for p in ("/data/data/com.termux/files/usr/bin/chromium-browser",
+              "/data/data/com.termux/files/usr/bin/chromium",
+              "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable",
+              "/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium",
+              "/opt/google/chrome/chrome", "/opt/pw-browsers/chromium"):
+        add(p)
+    for pattern in ("~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome", "/opt/pw-browsers/chromium-*/chrome-linux*/chrome"):
+        for p in sorted(glob.glob(os.path.expanduser(pattern)), reverse=True):
+            add(p)
+    return found
 
-    # 3. Linux / Termux / PATH Tespiti
-    candidates = [
-        "chromium-browser",
-        "chromium",
-        "google-chrome",
-        "google-chrome-stable",
-        "brave-browser",
-        "microsoft-edge-stable",
-        "microsoft-edge",
-        # Termux yolları
-        "/data/data/com.termux/files/usr/bin/chromium-browser",
-        "/data/data/com.termux/files/usr/bin/chromium",
-        "/data/data/com.termux/files/usr/bin/google-chrome",
-        # Linux genel yolları
-        "/usr/bin/chromium-browser",
-        "/usr/bin/chromium",
-        "/usr/bin/google-chrome",
-        "/usr/bin/google-chrome-stable",
-        "/snap/bin/chromium",
-    ]
-    for c in candidates:
-        if os.path.isabs(c):
-            if os.path.isfile(c) and os.access(c, os.X_OK):
-                return c
-        else:
-            p = shutil.which(c)
-            if p:
-                return p
 
-    return None
-
-def find_available_port(preferred=9222):
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        try:
-            s.bind(('127.0.0.1', preferred))
-            return preferred
-        except OSError:
-            s.bind(('127.0.0.1', 0))
-            return s.getsockname()[1]
-
-def stop_process(proc):
-    if not proc:
-        return
+# =============================================================================
+# 🧹 ESKİ SÜREÇ / PROFİL TEMİZLİĞİ
+# =============================================================================
+def cleanup_stale():
+    """Önceki çalıştırmalardan kalmış bu bota ait tarayıcıları ve profilleri temizler."""
+    markers = [PROFILE_PREFIX, ".haxball_chrome_profile"]
     try:
         if sys.platform == "win32":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            proc.terminate()
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            ps = ("Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and ("
+                  + " -or ".join("$_.CommandLine -like '*%s*'" % m for m in markers)
+                  + ") } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }")
+            subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        elif shutil.which("pkill"):
+            for m in markers:
+                subprocess.run(["pkill", "-f", m], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
+        pass
+    for d in glob.glob(os.path.join(tempfile.gettempdir(), PROFILE_PREFIX + "*")):
+        shutil.rmtree(d, ignore_errors=True)
 
 
-def make_ws_frame(msg):
-    data = msg.encode('utf-8')
-    length = len(data)
-    frame = bytearray([0x81])
-    mask = os.urandom(4)
-    if length <= 125: frame.append(0x80 | length)
-    elif length <= 65535: frame.append(0x80 | 126); frame.extend(struct.pack('>H', length))
-    else: frame.append(0x80 | 127); frame.extend(struct.pack('>Q', length))
-    frame.extend(mask)
-    frame.extend(bytearray(b ^ mask[i % 4] for i, b in enumerate(data)))
-    return bytes(frame)
+# =============================================================================
+# 🚀 TARAYICI BAŞLATMA
+# =============================================================================
+class Browser:
+    def __init__(self, path, mode):
+        self.path = path
+        self.mode = mode
+        self.proc = None
+        self.port = None
+        self.profile = tempfile.mkdtemp(prefix=PROFILE_PREFIX)
+        self.log_path = os.path.join(self.profile, "browser_log.txt")
 
-def parse_ws_frame(s):
-    h = s.recv(2)
-    if not h: return None
-    b1, b2 = h[0], h[1]
-    masked = bool(b2 & 0x80)
-    length = b2 & 0x7F
-    if length == 126: length = struct.unpack('>H', s.recv(2))[0]
-    elif length == 127: length = struct.unpack('>Q', s.recv(8))[0]
-    if masked: mask = s.recv(4)
-    data = b''
-    while len(data) < length:
-        chunk = s.recv(length - len(data))
-        if not chunk: break
-        data += chunk
-    if masked: data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
-    return data.decode('utf-8', errors='ignore')
+    def start(self, timeout=30):
+        args = [
+            self.path,
+            "--remote-debugging-port=0",
+            "--remote-allow-origins=*",
+            "--user-data-dir=" + self.profile,
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--disable-sync",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-default-apps",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-features=WebRtcHideLocalIpsWithMdns,Translate,CalculateNativeWinOcclusion",
+            "--autoplay-policy=no-user-gesture-required",
+            "--mute-audio",
+            "--disable-gpu",
+            "--no-sandbox",
+        ]
+        if self.mode == "headless-new":
+            args.append("--headless=new")
+        elif self.mode == "headless-old":
+            args.append("--headless")
+        else:  # görünür pencere, ekran dışına itilmiş
+            args += ["--window-position=-32000,-32000", "--window-size=800,600"]
+        args.append("about:blank")
 
-def ws_connect(port, ws_url):
-    ws_path = "/" + ws_url.split("/", 3)[3]
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.connect(("127.0.0.1", port))
-    req = f"GET {ws_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-    s.sendall(req.encode('utf-8'))
-    s.recv(4096)
-    return s
-
-def ws_eval(s, expr, req_id):
-    payload = {"id": req_id, "method": "Runtime.evaluate", "params": {"expression": expr, "awaitPromise": True, "returnByValue": True}}
-    s.sendall(make_ws_frame(json.dumps(payload)))
-    while True:
-        msg = parse_ws_frame(s)
-        if not msg: continue
-        res = json.loads(msg)
-        if res.get("id") == req_id:
-            return res.get("result", {}).get("result", {}).get("value")
-
-BOT_JS_TEMPLATE = "// =============================================================================\n// 🥩 KÖFTECİ YUSUF FUTSAL PRO BOT (v5.0 EXTRA AĞIR RACON EDITION)\n// 100% Hakiki Dana Eti Garantili, Otomatik 1v1 - 5v5 Ölçekleme, Şov Animasyonları,\n// Hız Radarı (km/h), Altın Gol, MVP & En Ağır Halısaha Küfürleri\n// =============================================================================\n\n(function() {\n    var targetHB = typeof HBInit !== \"undefined\" ? HBInit : (function() {\n        var iframes = document.querySelectorAll('iframe');\n        for (var i = 0; i < iframes.length; i++) {\n            try {\n                if (iframes[i].contentWindow && iframes[i].contentWindow.HBInit) {\n                    return iframes[i].contentWindow.HBInit;\n                }\n            } catch(e) {}\n        }\n        return null;\n    })();\n\n    if (!targetHB) {\n        console.error(\"❌ HBInit bulunamadı! Konsolun sol üstündeki 'top' menüsünden iframe'i seçin.\");\n        return;\n    }\n\n    var MAP_POOLS = {\"1\": \"{\\\"name\\\": \\\"\\ud83e\\udd69 K\\u00f6fteci Yusuf Futsal 1v1\\\", \\\"bg\\\": {\\\"type\\\": \\\"hockey\\\"}, \\\"width\\\": 428, \\\"height\\\": 184, \\\"vertexes\\\": [{\\\"x\\\": -338, \\\"y\\\": -40, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -338, \\\"y\\\": 40, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -342, \\\"y\\\": -40, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -351, \\\"y\\\": 32, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -351, \\\"y\\\": -32, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -342, \\\"y\\\": 40, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 338, \\\"y\\\": -40, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 338, \\\"y\\\": 40, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 342, \\\"y\\\": -40, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 351, \\\"y\\\": 32, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 351, \\\"y\\\": -32, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 342, \\\"y\\\": 40, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -338, \\\"y\\\": -142, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -338, \\\"y\\\": 142, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 338, \\\"y\\\": 142, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 338, \\\"y\\\": -142, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -158, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -36, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -171, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 36, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -338, \\\"y\\\": -158, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 338, \\\"y\\\": -158, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -338, \\\"y\\\": 158, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 158, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 171, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 338, \\\"y\\\": 158, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -78, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -78, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -78, \\\"y\\\": 120, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -70, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -70, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -66, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -58, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -58, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -66, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -54, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -54, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -46, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48, \\\"y\\\": 120, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -54, \\\"y\\\": 120, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -42, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -34, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -38, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -38, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -22, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -22, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30, \\\"y\\\": 120, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -24, \\\"y\\\": 120, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -10, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -18, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -18, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -10, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -2, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -2, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 18, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 26, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 22, \\\"y\\\": 120, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 22, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 30, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 30, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 38, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 38, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 50, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 42, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 42, \\\"y\\\": 120, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 50, \\\"y\\\": 120, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 50, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 42, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 54, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 54, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 66, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 66, \\\"y\\\": 126, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 74, \\\"y\\\": 114, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 72, \\\"y\\\": 120, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 66, \\\"y\\\": 120, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -76.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -76.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -68.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -68.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -76.0, \\\"y\\\": -120.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -68.0, \\\"y\\\": -120.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -64.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -56.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -56.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -56.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -56.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -64.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -64.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -64.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -44.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -52.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -52.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -52.0, \\\"y\\\": -120.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -52.0, \\\"y\\\": -120.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -44.0, \\\"y\\\": -120.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -44.0, \\\"y\\\": -120.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -44.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -44.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -52.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48.0, \\\"y\\\": -112.8, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48.0, \\\"y\\\": -110.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -32.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -40.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -40.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -40.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -40.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -32.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -32.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -32.0, \\\"y\\\": -120.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -32.0, \\\"y\\\": -120.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -36.0, \\\"y\\\": -120.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -20.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -28.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -28.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -28.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -28.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -20.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -28.0, \\\"y\\\": -120.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -22.0, \\\"y\\\": -120.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -16.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -16.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -16.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -8.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -4.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -4.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -4.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 4.0, \\\"y\\\": -117.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 4.0, \\\"y\\\": -117.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 4.0, \\\"y\\\": -123.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 4.0, \\\"y\\\": -123.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -4.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 12.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 12.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 10.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 14.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 10.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 14.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 12.0, \\\"y\\\": -130.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 12.0, \\\"y\\\": -128.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 20.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 20.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 20.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 28.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 28.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 28.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 52.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 44.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 44.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 44.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 44.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 52.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 52.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 52.0, \\\"y\\\": -120.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 52.0, \\\"y\\\": -120.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 48.0, \\\"y\\\": -120.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 56.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 64.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 64.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 64.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 64.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 56.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 56.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 56.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 58.0, \\\"y\\\": -130.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 58.0, \\\"y\\\": -128.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62.0, \\\"y\\\": -130.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62.0, \\\"y\\\": -128.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 68.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 76.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 72.0, \\\"y\\\": -126.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 72.0, \\\"y\\\": -114.0, \\\"trait\\\": \\\"v\\\"}], \\\"segments\\\": [{\\\"v0\\\": 0, \\\"v1\\\": 1, \\\"trait\\\": \\\"nc\\\"}, {\\\"v0\\\": 0, \\\"v1\\\": 2, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 4, \\\"v1\\\": 3, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 5, \\\"v1\\\": 1, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 2, \\\"v1\\\": 4, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90}, {\\\"v0\\\": 3, \\\"v1\\\": 5, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90}, {\\\"v0\\\": 7, \\\"v1\\\": 6, \\\"trait\\\": \\\"nc\\\"}, {\\\"v0\\\": 8, \\\"v1\\\": 6, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 9, \\\"v1\\\": 10, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 7, \\\"v1\\\": 11, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 10, \\\"v1\\\": 8, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90, \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 11, \\\"v1\\\": 9, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90, \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 12, \\\"v1\\\": 13, \\\"trait\\\": \\\"nc\\\", \\\"curve\\\": 180}, {\\\"v0\\\": 14, \\\"v1\\\": 15, \\\"trait\\\": \\\"nc\\\", \\\"curve\\\": 180}, {\\\"v0\\\": 16, \\\"v1\\\": 17, \\\"trait\\\": \\\"ko\\\"}, {\\\"v0\\\": 16, \\\"v1\\\": 18, \\\"trait\\\": \\\"ko\\\", \\\"vis\\\": false}, {\\\"v0\\\": 19, \\\"v1\\\": 17, \\\"trait\\\": \\\"ko\\\", \\\"curve\\\": 180, \\\"color\\\": \\\"DA4D4B\\\", \\\"cGroup\\\": [\\\"blueKO\\\"]}, {\\\"v0\\\": 21, \\\"v1\\\": 20, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 20, \\\"v1\\\": 0, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 1, \\\"v1\\\": 22, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 23, \\\"v1\\\": 19, \\\"trait\\\": \\\"ko\\\"}, {\\\"v0\\\": 23, \\\"v1\\\": 24, \\\"trait\\\": \\\"ko\\\", \\\"vis\\\": false}, {\\\"v0\\\": 17, \\\"v1\\\": 19, \\\"trait\\\": \\\"ko\\\", \\\"curve\\\": 180, \\\"color\\\": \\\"3377AE\\\", \\\"cGroup\\\": [\\\"redKO\\\"]}, {\\\"v0\\\": 22, \\\"v1\\\": 25, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 6, \\\"v1\\\": 21, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 25, \\\"v1\\\": 7, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 26, \\\"v1\\\": 27, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 28, \\\"v1\\\": 29, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 28, \\\"v1\\\": 30, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 31, \\\"v1\\\": 32, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 32, \\\"v1\\\": 33, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 33, \\\"v1\\\": 34, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 34, \\\"v1\\\": 31, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 35, \\\"v1\\\": 36, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 35, \\\"v1\\\": 37, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 39, \\\"v1\\\": 38, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 40, \\\"v1\\\": 41, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 42, \\\"v1\\\": 43, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 44, \\\"v1\\\": 45, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 44, \\\"v1\\\": 46, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 45, \\\"v1\\\": 47, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 48, \\\"v1\\\": 49, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 50, \\\"v1\\\": 51, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 51, \\\"v1\\\": 52, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 52, \\\"v1\\\": 53, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 54, \\\"v1\\\": 55, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 56, \\\"v1\\\": 58, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 57, \\\"v1\\\": 58, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 58, \\\"v1\\\": 59, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 60, \\\"v1\\\": 61, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 61, \\\"v1\\\": 62, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 62, \\\"v1\\\": 63, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 64, \\\"v1\\\": 65, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 65, \\\"v1\\\": 66, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 66, \\\"v1\\\": 67, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 67, \\\"v1\\\": 68, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 68, \\\"v1\\\": 69, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 70, \\\"v1\\\": 71, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 71, \\\"v1\\\": 72, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 72, \\\"v1\\\": 73, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 74, \\\"v1\\\": 75, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 74, \\\"v1\\\": 76, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 78, \\\"v1\\\": 77, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 79, \\\"v1\\\": 80, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 81, \\\"v1\\\": 82, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 83, \\\"v1\\\": 84, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 85, \\\"v1\\\": 86, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 87, \\\"v1\\\": 88, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 89, \\\"v1\\\": 90, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 91, \\\"v1\\\": 92, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 93, \\\"v1\\\": 94, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 95, \\\"v1\\\": 96, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 97, \\\"v1\\\": 98, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 99, \\\"v1\\\": 100, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 101, \\\"v1\\\": 102, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 103, \\\"v1\\\": 104, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 105, \\\"v1\\\": 106, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 107, \\\"v1\\\": 108, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 109, \\\"v1\\\": 110, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 111, \\\"v1\\\": 112, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 113, \\\"v1\\\": 114, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 115, \\\"v1\\\": 116, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 117, \\\"v1\\\": 118, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 119, \\\"v1\\\": 120, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 121, \\\"v1\\\": 122, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 123, \\\"v1\\\": 124, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 125, \\\"v1\\\": 126, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 127, \\\"v1\\\": 128, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 129, \\\"v1\\\": 130, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 131, \\\"v1\\\": 132, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 133, \\\"v1\\\": 134, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 135, \\\"v1\\\": 136, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 137, \\\"v1\\\": 138, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 139, \\\"v1\\\": 140, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 141, \\\"v1\\\": 142, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 143, \\\"v1\\\": 144, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 145, \\\"v1\\\": 146, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 147, \\\"v1\\\": 148, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 149, \\\"v1\\\": 150, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 151, \\\"v1\\\": 152, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 153, \\\"v1\\\": 154, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 155, \\\"v1\\\": 156, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 157, \\\"v1\\\": 158, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 159, \\\"v1\\\": 160, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 161, \\\"v1\\\": 162, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 163, \\\"v1\\\": 164, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 165, \\\"v1\\\": 166, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 167, \\\"v1\\\": 168, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 169, \\\"v1\\\": 170, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 171, \\\"v1\\\": 172, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 173, \\\"v1\\\": 174, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 175, \\\"v1\\\": 176, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 177, \\\"v1\\\": 178, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}], \\\"planes\\\": [{\\\"normal\\\": [0, 1], \\\"dist\\\": -171, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [0, -1], \\\"dist\\\": -171, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [1, 0], \\\"dist\\\": -382, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [-1, 0], \\\"dist\\\": -382, \\\"trait\\\": \\\"pb\\\"}], \\\"goals\\\": [{\\\"p0\\\": [-340.31, -40.5], \\\"p1\\\": [-340.31, 40.5], \\\"team\\\": \\\"red\\\"}, {\\\"p0\\\": [340.31, -40.5], \\\"p1\\\": [340.31, 40.5], \\\"team\\\": \\\"blue\\\"}], \\\"discs\\\": [{\\\"pos\\\": [0, 0], \\\"cGroup\\\": [\\\"ball\\\", \\\"kick\\\", \\\"score\\\"], \\\"radius\\\": 6.4, \\\"color\\\": \\\"FFEA00\\\", \\\"bCoef\\\": 0.4, \\\"invMass\\\": 1.5}, {\\\"pos\\\": [-338, -40], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"CE9E9E\\\"}, {\\\"pos\\\": [-338, 40], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"CE9E9E\\\"}, {\\\"pos\\\": [338, -40], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"9EAFCE\\\"}, {\\\"pos\\\": [338, 40], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"9EAFCE\\\"}], \\\"ballPhysics\\\": \\\"disc0\\\", \\\"playerPhysics\\\": {\\\"bCoef\\\": 0, \\\"acceleration\\\": 0.11, \\\"kickingAcceleration\\\": 0.083}, \\\"traits\\\": {\\\"v\\\": {\\\"cMask\\\": [\\\"\\\"]}, \\\"bb\\\": {\\\"cMask\\\": [\\\"ball\\\"], \\\"bias\\\": 99, \\\"color\\\": \\\"1E252A\\\"}, \\\"pb\\\": {\\\"bCoef\\\": 1, \\\"cMask\\\": [\\\"all\\\"], \\\"bias\\\": 99}, \\\"nc\\\": {\\\"cMask\\\": [\\\"\\\"], \\\"color\\\": \\\"737573\\\"}, \\\"p\\\": {\\\"radius\\\": 5, \\\"invMass\\\": 0}, \\\"n\\\": {\\\"bCoef\\\": 0.1, \\\"cMask\\\": [\\\"ball\\\"], \\\"bias\\\": 3, \\\"color\\\": \\\"DA4D4B\\\"}, \\\"ko\\\": {\\\"bCoef\\\": 0.1, \\\"cGroup\\\": [\\\"redKO\\\", \\\"blueKO\\\"], \\\"cMask\\\": [\\\"red\\\", \\\"blue\\\"], \\\"color\\\": \\\"737573\\\"}}}\", \"2\": \"{\\\"name\\\": \\\"\\ud83e\\udd69 K\\u00f6fteci Yusuf Futsal 2v2\\\", \\\"bg\\\": {\\\"type\\\": \\\"hockey\\\"}, \\\"width\\\": 570, \\\"height\\\": 246, \\\"vertexes\\\": [{\\\"x\\\": -450, \\\"y\\\": -54, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -450, \\\"y\\\": 54, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -456, \\\"y\\\": -54, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -468, \\\"y\\\": 42, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -468, \\\"y\\\": -42, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -456, \\\"y\\\": 54, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 450, \\\"y\\\": -54, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 450, \\\"y\\\": 54, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 456, \\\"y\\\": -54, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 468, \\\"y\\\": 42, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 468, \\\"y\\\": -42, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 456, \\\"y\\\": 54, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -450, \\\"y\\\": -189, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -450, \\\"y\\\": 189, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 450, \\\"y\\\": 189, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 450, \\\"y\\\": -189, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -210, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -48, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -228, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 48, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -450, \\\"y\\\": -210, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 450, \\\"y\\\": -210, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -450, \\\"y\\\": 210, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 210, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 228, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 450, \\\"y\\\": 210, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -78, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -78, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -78, \\\"y\\\": 157, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -70, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -70, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -66, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -58, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -58, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -66, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -54, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -54, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -46, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48, \\\"y\\\": 157, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -54, \\\"y\\\": 157, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -42, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -34, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -38, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -38, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -22, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -22, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30, \\\"y\\\": 157, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -24, \\\"y\\\": 157, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -10, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -18, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -18, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -10, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -2, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -2, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 18, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 26, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 22, \\\"y\\\": 157, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 22, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 30, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 30, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 38, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 38, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 50, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 42, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 42, \\\"y\\\": 157, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 50, \\\"y\\\": 157, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 50, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 42, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 54, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 54, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 66, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 66, \\\"y\\\": 163, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 74, \\\"y\\\": 151, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 72, \\\"y\\\": 157, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 66, \\\"y\\\": 157, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -76.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -76.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -68.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -68.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -76.0, \\\"y\\\": -157.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -68.0, \\\"y\\\": -157.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -64.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -56.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -56.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -56.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -56.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -64.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -64.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -64.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -44.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -52.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -52.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -52.0, \\\"y\\\": -157.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -52.0, \\\"y\\\": -157.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -44.0, \\\"y\\\": -157.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -44.0, \\\"y\\\": -157.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -44.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -44.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -52.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48.0, \\\"y\\\": -149.8, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48.0, \\\"y\\\": -147.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -32.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -40.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -40.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -40.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -40.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -32.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -32.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -32.0, \\\"y\\\": -157.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -32.0, \\\"y\\\": -157.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -36.0, \\\"y\\\": -157.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -20.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -28.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -28.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -28.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -28.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -20.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -28.0, \\\"y\\\": -157.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -22.0, \\\"y\\\": -157.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -16.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -16.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -16.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -8.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -4.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -4.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -4.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 4.0, \\\"y\\\": -154.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 4.0, \\\"y\\\": -154.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 4.0, \\\"y\\\": -160.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 4.0, \\\"y\\\": -160.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -4.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 12.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 12.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 10.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 14.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 10.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 14.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 12.0, \\\"y\\\": -167.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 12.0, \\\"y\\\": -165.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 20.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 20.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 20.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 28.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 28.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 28.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 52.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 44.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 44.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 44.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 44.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 52.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 52.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 52.0, \\\"y\\\": -157.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 52.0, \\\"y\\\": -157.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 48.0, \\\"y\\\": -157.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 56.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 64.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 64.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 64.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 64.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 56.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 56.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 56.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 58.0, \\\"y\\\": -167.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 58.0, \\\"y\\\": -165.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62.0, \\\"y\\\": -167.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62.0, \\\"y\\\": -165.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 68.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 76.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 72.0, \\\"y\\\": -163.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 72.0, \\\"y\\\": -151.0, \\\"trait\\\": \\\"v\\\"}], \\\"segments\\\": [{\\\"v0\\\": 0, \\\"v1\\\": 1, \\\"trait\\\": \\\"nc\\\"}, {\\\"v0\\\": 0, \\\"v1\\\": 2, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 4, \\\"v1\\\": 3, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 5, \\\"v1\\\": 1, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 2, \\\"v1\\\": 4, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90}, {\\\"v0\\\": 3, \\\"v1\\\": 5, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90}, {\\\"v0\\\": 7, \\\"v1\\\": 6, \\\"trait\\\": \\\"nc\\\"}, {\\\"v0\\\": 8, \\\"v1\\\": 6, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 9, \\\"v1\\\": 10, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 7, \\\"v1\\\": 11, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 10, \\\"v1\\\": 8, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90, \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 11, \\\"v1\\\": 9, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90, \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 12, \\\"v1\\\": 13, \\\"trait\\\": \\\"nc\\\", \\\"curve\\\": 180}, {\\\"v0\\\": 14, \\\"v1\\\": 15, \\\"trait\\\": \\\"nc\\\", \\\"curve\\\": 180}, {\\\"v0\\\": 16, \\\"v1\\\": 17, \\\"trait\\\": \\\"ko\\\"}, {\\\"v0\\\": 16, \\\"v1\\\": 18, \\\"trait\\\": \\\"ko\\\", \\\"vis\\\": false}, {\\\"v0\\\": 19, \\\"v1\\\": 17, \\\"trait\\\": \\\"ko\\\", \\\"curve\\\": 180, \\\"color\\\": \\\"DA4D4B\\\", \\\"cGroup\\\": [\\\"blueKO\\\"]}, {\\\"v0\\\": 21, \\\"v1\\\": 20, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 20, \\\"v1\\\": 0, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 1, \\\"v1\\\": 22, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 23, \\\"v1\\\": 19, \\\"trait\\\": \\\"ko\\\"}, {\\\"v0\\\": 23, \\\"v1\\\": 24, \\\"trait\\\": \\\"ko\\\", \\\"vis\\\": false}, {\\\"v0\\\": 17, \\\"v1\\\": 19, \\\"trait\\\": \\\"ko\\\", \\\"curve\\\": 180, \\\"color\\\": \\\"3377AE\\\", \\\"cGroup\\\": [\\\"redKO\\\"]}, {\\\"v0\\\": 22, \\\"v1\\\": 25, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 6, \\\"v1\\\": 21, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 25, \\\"v1\\\": 7, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 26, \\\"v1\\\": 27, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 28, \\\"v1\\\": 29, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 28, \\\"v1\\\": 30, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 31, \\\"v1\\\": 32, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 32, \\\"v1\\\": 33, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 33, \\\"v1\\\": 34, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 34, \\\"v1\\\": 31, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 35, \\\"v1\\\": 36, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 35, \\\"v1\\\": 37, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 39, \\\"v1\\\": 38, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 40, \\\"v1\\\": 41, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 42, \\\"v1\\\": 43, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 44, \\\"v1\\\": 45, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 44, \\\"v1\\\": 46, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 45, \\\"v1\\\": 47, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 48, \\\"v1\\\": 49, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 50, \\\"v1\\\": 51, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 51, \\\"v1\\\": 52, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 52, \\\"v1\\\": 53, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 54, \\\"v1\\\": 55, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 56, \\\"v1\\\": 58, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 57, \\\"v1\\\": 58, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 58, \\\"v1\\\": 59, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 60, \\\"v1\\\": 61, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 61, \\\"v1\\\": 62, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 62, \\\"v1\\\": 63, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 64, \\\"v1\\\": 65, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 65, \\\"v1\\\": 66, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 66, \\\"v1\\\": 67, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 67, \\\"v1\\\": 68, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 68, \\\"v1\\\": 69, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 70, \\\"v1\\\": 71, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 71, \\\"v1\\\": 72, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 72, \\\"v1\\\": 73, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 74, \\\"v1\\\": 75, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 74, \\\"v1\\\": 76, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 78, \\\"v1\\\": 77, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 79, \\\"v1\\\": 80, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 81, \\\"v1\\\": 82, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 83, \\\"v1\\\": 84, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 85, \\\"v1\\\": 86, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 87, \\\"v1\\\": 88, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 89, \\\"v1\\\": 90, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 91, \\\"v1\\\": 92, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 93, \\\"v1\\\": 94, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 95, \\\"v1\\\": 96, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 97, \\\"v1\\\": 98, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 99, \\\"v1\\\": 100, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 101, \\\"v1\\\": 102, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 103, \\\"v1\\\": 104, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 105, \\\"v1\\\": 106, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 107, \\\"v1\\\": 108, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 109, \\\"v1\\\": 110, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 111, \\\"v1\\\": 112, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 113, \\\"v1\\\": 114, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 115, \\\"v1\\\": 116, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 117, \\\"v1\\\": 118, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 119, \\\"v1\\\": 120, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 121, \\\"v1\\\": 122, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 123, \\\"v1\\\": 124, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 125, \\\"v1\\\": 126, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 127, \\\"v1\\\": 128, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 129, \\\"v1\\\": 130, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 131, \\\"v1\\\": 132, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 133, \\\"v1\\\": 134, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 135, \\\"v1\\\": 136, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 137, \\\"v1\\\": 138, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 139, \\\"v1\\\": 140, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 141, \\\"v1\\\": 142, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 143, \\\"v1\\\": 144, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 145, \\\"v1\\\": 146, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 147, \\\"v1\\\": 148, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 149, \\\"v1\\\": 150, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 151, \\\"v1\\\": 152, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 153, \\\"v1\\\": 154, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 155, \\\"v1\\\": 156, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 157, \\\"v1\\\": 158, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 159, \\\"v1\\\": 160, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 161, \\\"v1\\\": 162, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 163, \\\"v1\\\": 164, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 165, \\\"v1\\\": 166, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 167, \\\"v1\\\": 168, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 169, \\\"v1\\\": 170, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 171, \\\"v1\\\": 172, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 173, \\\"v1\\\": 174, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 175, \\\"v1\\\": 176, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 177, \\\"v1\\\": 178, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}], \\\"planes\\\": [{\\\"normal\\\": [0, 1], \\\"dist\\\": -228, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [0, -1], \\\"dist\\\": -228, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [1, 0], \\\"dist\\\": -510, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [-1, 0], \\\"dist\\\": -510, \\\"trait\\\": \\\"pb\\\"}], \\\"goals\\\": [{\\\"p0\\\": [-453.75, -54.0], \\\"p1\\\": [-453.75, 54.0], \\\"team\\\": \\\"red\\\"}, {\\\"p0\\\": [453.75, -54.0], \\\"p1\\\": [453.75, 54.0], \\\"team\\\": \\\"blue\\\"}], \\\"discs\\\": [{\\\"pos\\\": [0, 0], \\\"cGroup\\\": [\\\"ball\\\", \\\"kick\\\", \\\"score\\\"], \\\"radius\\\": 6.4, \\\"color\\\": \\\"FFEA00\\\", \\\"bCoef\\\": 0.4, \\\"invMass\\\": 1.5}, {\\\"pos\\\": [-450, -54], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"CE9E9E\\\"}, {\\\"pos\\\": [-450, 54], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"CE9E9E\\\"}, {\\\"pos\\\": [450, -54], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"9EAFCE\\\"}, {\\\"pos\\\": [450, 54], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"9EAFCE\\\"}], \\\"ballPhysics\\\": \\\"disc0\\\", \\\"playerPhysics\\\": {\\\"bCoef\\\": 0, \\\"acceleration\\\": 0.11, \\\"kickingAcceleration\\\": 0.083}, \\\"traits\\\": {\\\"v\\\": {\\\"cMask\\\": [\\\"\\\"]}, \\\"bb\\\": {\\\"cMask\\\": [\\\"ball\\\"], \\\"bias\\\": 99, \\\"color\\\": \\\"1E252A\\\"}, \\\"pb\\\": {\\\"bCoef\\\": 1, \\\"cMask\\\": [\\\"all\\\"], \\\"bias\\\": 99}, \\\"nc\\\": {\\\"cMask\\\": [\\\"\\\"], \\\"color\\\": \\\"737573\\\"}, \\\"p\\\": {\\\"radius\\\": 5, \\\"invMass\\\": 0}, \\\"n\\\": {\\\"bCoef\\\": 0.1, \\\"cMask\\\": [\\\"ball\\\"], \\\"bias\\\": 3, \\\"color\\\": \\\"DA4D4B\\\"}, \\\"ko\\\": {\\\"bCoef\\\": 0.1, \\\"cGroup\\\": [\\\"redKO\\\", \\\"blueKO\\\"], \\\"cMask\\\": [\\\"red\\\", \\\"blue\\\"], \\\"color\\\": \\\"737573\\\"}}}\", \"3\": \"{\\\"name\\\": \\\"\\ud83e\\udd69 K\\u00f6fteci Yusuf Futsal 3v3\\\", \\\"bg\\\": {\\\"type\\\": \\\"hockey\\\"}, \\\"width\\\": 703, \\\"height\\\": 303, \\\"vertexes\\\": [{\\\"x\\\": -555, \\\"y\\\": -67, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -555, \\\"y\\\": 67, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -562, \\\"y\\\": -67, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -577, \\\"y\\\": 52, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -577, \\\"y\\\": -52, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -562, \\\"y\\\": 67, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 555, \\\"y\\\": -67, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 555, \\\"y\\\": 67, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 562, \\\"y\\\": -67, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 577, \\\"y\\\": 52, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 577, \\\"y\\\": -52, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 562, \\\"y\\\": 67, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -555, \\\"y\\\": -233, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -555, \\\"y\\\": 233, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 555, \\\"y\\\": 233, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 555, \\\"y\\\": -233, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -259, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -59, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -281, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 59, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -555, \\\"y\\\": -259, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 555, \\\"y\\\": -259, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -555, \\\"y\\\": 259, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 259, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 281, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 555, \\\"y\\\": 259, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -78, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -78, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -78, \\\"y\\\": 192, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -70, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -70, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -66, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -58, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -58, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -66, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -54, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -54, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -46, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48, \\\"y\\\": 192, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -54, \\\"y\\\": 192, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -42, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -34, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -38, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -38, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -22, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -22, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30, \\\"y\\\": 192, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -24, \\\"y\\\": 192, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -10, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -18, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -18, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -10, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -2, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -2, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 18, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 26, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 22, \\\"y\\\": 192, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 22, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 30, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 30, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 38, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 38, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 50, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 42, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 42, \\\"y\\\": 192, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 50, \\\"y\\\": 192, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 50, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 42, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 54, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 54, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 66, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 66, \\\"y\\\": 199, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 74, \\\"y\\\": 186, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 72, \\\"y\\\": 192, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 66, \\\"y\\\": 192, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -82.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -82.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -73.67, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -73.67, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -82.33, \\\"y\\\": -192.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -73.67, \\\"y\\\": -192.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -69.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -60.67, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -60.67, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -60.67, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -60.67, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -69.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -69.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -69.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -47.67, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -56.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -56.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -56.33, \\\"y\\\": -192.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -56.33, \\\"y\\\": -192.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -47.67, \\\"y\\\": -192.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -47.67, \\\"y\\\": -192.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -47.67, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -47.67, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -56.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -52.0, \\\"y\\\": -184.7, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -52.0, \\\"y\\\": -181.67, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -34.67, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -43.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -43.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -43.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -43.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -34.67, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -34.67, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -34.67, \\\"y\\\": -192.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -34.67, \\\"y\\\": -192.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -39.0, \\\"y\\\": -192.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -21.67, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -21.67, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30.33, \\\"y\\\": -192.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -23.83, \\\"y\\\": -192.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -17.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -17.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -17.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -8.67, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -4.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -4.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -4.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.08, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.08, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 4.33, \\\"y\\\": -189.25, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 4.33, \\\"y\\\": -189.25, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 4.33, \\\"y\\\": -195.75, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 4.33, \\\"y\\\": -195.75, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.08, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.08, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -4.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 13.0, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 13.0, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 10.83, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 15.17, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 10.83, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 15.17, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 13.0, \\\"y\\\": -203.33, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 13.0, \\\"y\\\": -201.17, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 21.67, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 21.67, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 21.67, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 30.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 30.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 30.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 56.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 47.67, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 47.67, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 47.67, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 47.67, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 56.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 56.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 56.33, \\\"y\\\": -192.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 56.33, \\\"y\\\": -192.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 52.0, \\\"y\\\": -192.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 60.67, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 69.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 69.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 69.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 69.33, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 60.67, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 60.67, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 60.67, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62.83, \\\"y\\\": -203.33, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62.83, \\\"y\\\": -201.17, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 67.17, \\\"y\\\": -203.33, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 67.17, \\\"y\\\": -201.17, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 73.67, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 82.33, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 78.0, \\\"y\\\": -199.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 78.0, \\\"y\\\": -186.0, \\\"trait\\\": \\\"v\\\"}], \\\"segments\\\": [{\\\"v0\\\": 0, \\\"v1\\\": 1, \\\"trait\\\": \\\"nc\\\"}, {\\\"v0\\\": 0, \\\"v1\\\": 2, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 4, \\\"v1\\\": 3, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 5, \\\"v1\\\": 1, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 2, \\\"v1\\\": 4, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90}, {\\\"v0\\\": 3, \\\"v1\\\": 5, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90}, {\\\"v0\\\": 7, \\\"v1\\\": 6, \\\"trait\\\": \\\"nc\\\"}, {\\\"v0\\\": 8, \\\"v1\\\": 6, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 9, \\\"v1\\\": 10, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 7, \\\"v1\\\": 11, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 10, \\\"v1\\\": 8, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90, \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 11, \\\"v1\\\": 9, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90, \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 12, \\\"v1\\\": 13, \\\"trait\\\": \\\"nc\\\", \\\"curve\\\": 180}, {\\\"v0\\\": 14, \\\"v1\\\": 15, \\\"trait\\\": \\\"nc\\\", \\\"curve\\\": 180}, {\\\"v0\\\": 16, \\\"v1\\\": 17, \\\"trait\\\": \\\"ko\\\"}, {\\\"v0\\\": 16, \\\"v1\\\": 18, \\\"trait\\\": \\\"ko\\\", \\\"vis\\\": false}, {\\\"v0\\\": 19, \\\"v1\\\": 17, \\\"trait\\\": \\\"ko\\\", \\\"curve\\\": 180, \\\"color\\\": \\\"DA4D4B\\\", \\\"cGroup\\\": [\\\"blueKO\\\"]}, {\\\"v0\\\": 21, \\\"v1\\\": 20, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 20, \\\"v1\\\": 0, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 1, \\\"v1\\\": 22, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 23, \\\"v1\\\": 19, \\\"trait\\\": \\\"ko\\\"}, {\\\"v0\\\": 23, \\\"v1\\\": 24, \\\"trait\\\": \\\"ko\\\", \\\"vis\\\": false}, {\\\"v0\\\": 17, \\\"v1\\\": 19, \\\"trait\\\": \\\"ko\\\", \\\"curve\\\": 180, \\\"color\\\": \\\"3377AE\\\", \\\"cGroup\\\": [\\\"redKO\\\"]}, {\\\"v0\\\": 22, \\\"v1\\\": 25, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 6, \\\"v1\\\": 21, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 25, \\\"v1\\\": 7, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 26, \\\"v1\\\": 27, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 28, \\\"v1\\\": 29, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 28, \\\"v1\\\": 30, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 31, \\\"v1\\\": 32, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 32, \\\"v1\\\": 33, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 33, \\\"v1\\\": 34, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 34, \\\"v1\\\": 31, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 35, \\\"v1\\\": 36, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 35, \\\"v1\\\": 37, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 39, \\\"v1\\\": 38, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 40, \\\"v1\\\": 41, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 42, \\\"v1\\\": 43, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 44, \\\"v1\\\": 45, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 44, \\\"v1\\\": 46, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 45, \\\"v1\\\": 47, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 48, \\\"v1\\\": 49, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 50, \\\"v1\\\": 51, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 51, \\\"v1\\\": 52, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 52, \\\"v1\\\": 53, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 54, \\\"v1\\\": 55, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 56, \\\"v1\\\": 58, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 57, \\\"v1\\\": 58, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 58, \\\"v1\\\": 59, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 60, \\\"v1\\\": 61, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 61, \\\"v1\\\": 62, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 62, \\\"v1\\\": 63, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 64, \\\"v1\\\": 65, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 65, \\\"v1\\\": 66, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 66, \\\"v1\\\": 67, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 67, \\\"v1\\\": 68, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 68, \\\"v1\\\": 69, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 70, \\\"v1\\\": 71, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 71, \\\"v1\\\": 72, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 72, \\\"v1\\\": 73, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 74, \\\"v1\\\": 75, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 74, \\\"v1\\\": 76, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 78, \\\"v1\\\": 77, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 79, \\\"v1\\\": 80, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 81, \\\"v1\\\": 82, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 83, \\\"v1\\\": 84, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 85, \\\"v1\\\": 86, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 87, \\\"v1\\\": 88, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 89, \\\"v1\\\": 90, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 91, \\\"v1\\\": 92, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 93, \\\"v1\\\": 94, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 95, \\\"v1\\\": 96, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 97, \\\"v1\\\": 98, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 99, \\\"v1\\\": 100, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 101, \\\"v1\\\": 102, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 103, \\\"v1\\\": 104, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 105, \\\"v1\\\": 106, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 107, \\\"v1\\\": 108, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 109, \\\"v1\\\": 110, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 111, \\\"v1\\\": 112, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 113, \\\"v1\\\": 114, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 115, \\\"v1\\\": 116, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 117, \\\"v1\\\": 118, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 119, \\\"v1\\\": 120, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 121, \\\"v1\\\": 122, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 123, \\\"v1\\\": 124, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 125, \\\"v1\\\": 126, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 127, \\\"v1\\\": 128, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 129, \\\"v1\\\": 130, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 131, \\\"v1\\\": 132, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 133, \\\"v1\\\": 134, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 135, \\\"v1\\\": 136, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 137, \\\"v1\\\": 138, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 139, \\\"v1\\\": 140, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 141, \\\"v1\\\": 142, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 143, \\\"v1\\\": 144, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 145, \\\"v1\\\": 146, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 147, \\\"v1\\\": 148, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 149, \\\"v1\\\": 150, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 151, \\\"v1\\\": 152, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 153, \\\"v1\\\": 154, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 155, \\\"v1\\\": 156, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 157, \\\"v1\\\": 158, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 159, \\\"v1\\\": 160, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 161, \\\"v1\\\": 162, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 163, \\\"v1\\\": 164, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 165, \\\"v1\\\": 166, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 167, \\\"v1\\\": 168, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 169, \\\"v1\\\": 170, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 171, \\\"v1\\\": 172, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 173, \\\"v1\\\": 174, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 175, \\\"v1\\\": 176, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 177, \\\"v1\\\": 178, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}], \\\"planes\\\": [{\\\"normal\\\": [0, 1], \\\"dist\\\": -281, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [0, -1], \\\"dist\\\": -281, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [1, 0], \\\"dist\\\": -629, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [-1, 0], \\\"dist\\\": -629, \\\"trait\\\": \\\"pb\\\"}], \\\"goals\\\": [{\\\"p0\\\": [-559.62, -66.6], \\\"p1\\\": [-559.62, 66.6], \\\"team\\\": \\\"red\\\"}, {\\\"p0\\\": [559.62, -66.6], \\\"p1\\\": [559.62, 66.6], \\\"team\\\": \\\"blue\\\"}], \\\"discs\\\": [{\\\"pos\\\": [0, 0], \\\"cGroup\\\": [\\\"ball\\\", \\\"kick\\\", \\\"score\\\"], \\\"radius\\\": 6.4, \\\"color\\\": \\\"FFEA00\\\", \\\"bCoef\\\": 0.4, \\\"invMass\\\": 1.5}, {\\\"pos\\\": [-555, -67], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"CE9E9E\\\"}, {\\\"pos\\\": [-555, 67], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"CE9E9E\\\"}, {\\\"pos\\\": [555, -67], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"9EAFCE\\\"}, {\\\"pos\\\": [555, 67], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"9EAFCE\\\"}], \\\"ballPhysics\\\": \\\"disc0\\\", \\\"playerPhysics\\\": {\\\"bCoef\\\": 0, \\\"acceleration\\\": 0.11, \\\"kickingAcceleration\\\": 0.083}, \\\"traits\\\": {\\\"v\\\": {\\\"cMask\\\": [\\\"\\\"]}, \\\"bb\\\": {\\\"cMask\\\": [\\\"ball\\\"], \\\"bias\\\": 99, \\\"color\\\": \\\"1E252A\\\"}, \\\"pb\\\": {\\\"bCoef\\\": 1, \\\"cMask\\\": [\\\"all\\\"], \\\"bias\\\": 99}, \\\"nc\\\": {\\\"cMask\\\": [\\\"\\\"], \\\"color\\\": \\\"737573\\\"}, \\\"p\\\": {\\\"radius\\\": 5, \\\"invMass\\\": 0}, \\\"n\\\": {\\\"bCoef\\\": 0.1, \\\"cMask\\\": [\\\"ball\\\"], \\\"bias\\\": 3, \\\"color\\\": \\\"DA4D4B\\\"}, \\\"ko\\\": {\\\"bCoef\\\": 0.1, \\\"cGroup\\\": [\\\"redKO\\\", \\\"blueKO\\\"], \\\"cMask\\\": [\\\"red\\\", \\\"blue\\\"], \\\"color\\\": \\\"737573\\\"}}}\", \"4\": \"{\\\"name\\\": \\\"\\ud83e\\udd69 K\\u00f6fteci Yusuf Futsal 4v4\\\", \\\"bg\\\": {\\\"type\\\": \\\"hockey\\\"}, \\\"width\\\": 836, \\\"height\\\": 361, \\\"vertexes\\\": [{\\\"x\\\": -660, \\\"y\\\": -79, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -660, \\\"y\\\": 79, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -669, \\\"y\\\": -79, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -686, \\\"y\\\": 62, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -686, \\\"y\\\": -62, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -669, \\\"y\\\": 79, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 660, \\\"y\\\": -79, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 660, \\\"y\\\": 79, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 669, \\\"y\\\": -79, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 686, \\\"y\\\": 62, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 686, \\\"y\\\": -62, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 669, \\\"y\\\": 79, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -660, \\\"y\\\": -277, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -660, \\\"y\\\": 277, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 660, \\\"y\\\": 277, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 660, \\\"y\\\": -277, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -308, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -70, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -334, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 70, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -660, \\\"y\\\": -308, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 660, \\\"y\\\": -308, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -660, \\\"y\\\": 308, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 308, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 334, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 660, \\\"y\\\": 308, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -98, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -98, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -98, \\\"y\\\": 230, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -88, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -88, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -83, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -73, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -73, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -83, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -68, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -68, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -58, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -61, \\\"y\\\": 230, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -68, \\\"y\\\": 230, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -53, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -43, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -38, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -38, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -28, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -28, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -38, \\\"y\\\": 230, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -31, \\\"y\\\": 230, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -13, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -23, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -23, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -13, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -3, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -3, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 22, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 32, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 27, \\\"y\\\": 230, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 27, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 37, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 37, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 47, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 47, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 52, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 52, \\\"y\\\": 230, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62, \\\"y\\\": 230, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 62, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 52, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 67, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 67, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 77, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 77, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 82, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 82, \\\"y\\\": 238, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 92, \\\"y\\\": 222, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 89, \\\"y\\\": 230, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 82, \\\"y\\\": 230, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -101.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -101.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -90.67, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -90.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -101.33, \\\"y\\\": -230.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -90.67, \\\"y\\\": -230.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -85.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -74.67, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -74.67, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -74.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -74.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -85.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -85.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -85.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -58.67, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -69.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -69.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -69.33, \\\"y\\\": -230.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -69.33, \\\"y\\\": -230.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -58.67, \\\"y\\\": -230.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -58.67, \\\"y\\\": -230.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -58.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -58.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -69.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -64.0, \\\"y\\\": -220.4, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -64.0, \\\"y\\\": -216.67, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -42.67, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -53.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -53.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -53.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -53.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -42.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -42.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -42.67, \\\"y\\\": -230.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -42.67, \\\"y\\\": -230.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48.0, \\\"y\\\": -230.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -26.67, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -37.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -37.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -37.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -37.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -26.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -37.33, \\\"y\\\": -230.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -29.33, \\\"y\\\": -230.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -21.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -21.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -21.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -10.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -5.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -5.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -5.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 5.33, \\\"y\\\": -226.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 5.33, \\\"y\\\": -226.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 5.33, \\\"y\\\": -234.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 5.33, \\\"y\\\": -234.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -5.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 16.0, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 16.0, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 13.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 18.67, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 13.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 18.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 16.0, \\\"y\\\": -243.33, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 16.0, \\\"y\\\": -240.67, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 26.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 26.67, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 26.67, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 37.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 37.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 37.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 69.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 58.67, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 58.67, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 58.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 58.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 69.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 69.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 69.33, \\\"y\\\": -230.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 69.33, \\\"y\\\": -230.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 64.0, \\\"y\\\": -230.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 74.67, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 85.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 85.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 85.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 85.33, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 74.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 74.67, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 74.67, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 77.33, \\\"y\\\": -243.33, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 77.33, \\\"y\\\": -240.67, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 82.67, \\\"y\\\": -243.33, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 82.67, \\\"y\\\": -240.67, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 90.67, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 101.33, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 96.0, \\\"y\\\": -238.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 96.0, \\\"y\\\": -222.0, \\\"trait\\\": \\\"v\\\"}], \\\"segments\\\": [{\\\"v0\\\": 0, \\\"v1\\\": 1, \\\"trait\\\": \\\"nc\\\"}, {\\\"v0\\\": 0, \\\"v1\\\": 2, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 4, \\\"v1\\\": 3, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 5, \\\"v1\\\": 1, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 2, \\\"v1\\\": 4, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90}, {\\\"v0\\\": 3, \\\"v1\\\": 5, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90}, {\\\"v0\\\": 7, \\\"v1\\\": 6, \\\"trait\\\": \\\"nc\\\"}, {\\\"v0\\\": 8, \\\"v1\\\": 6, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 9, \\\"v1\\\": 10, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 7, \\\"v1\\\": 11, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 10, \\\"v1\\\": 8, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90, \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 11, \\\"v1\\\": 9, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90, \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 12, \\\"v1\\\": 13, \\\"trait\\\": \\\"nc\\\", \\\"curve\\\": 180}, {\\\"v0\\\": 14, \\\"v1\\\": 15, \\\"trait\\\": \\\"nc\\\", \\\"curve\\\": 180}, {\\\"v0\\\": 16, \\\"v1\\\": 17, \\\"trait\\\": \\\"ko\\\"}, {\\\"v0\\\": 16, \\\"v1\\\": 18, \\\"trait\\\": \\\"ko\\\", \\\"vis\\\": false}, {\\\"v0\\\": 19, \\\"v1\\\": 17, \\\"trait\\\": \\\"ko\\\", \\\"curve\\\": 180, \\\"color\\\": \\\"DA4D4B\\\", \\\"cGroup\\\": [\\\"blueKO\\\"]}, {\\\"v0\\\": 21, \\\"v1\\\": 20, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 20, \\\"v1\\\": 0, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 1, \\\"v1\\\": 22, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 23, \\\"v1\\\": 19, \\\"trait\\\": \\\"ko\\\"}, {\\\"v0\\\": 23, \\\"v1\\\": 24, \\\"trait\\\": \\\"ko\\\", \\\"vis\\\": false}, {\\\"v0\\\": 17, \\\"v1\\\": 19, \\\"trait\\\": \\\"ko\\\", \\\"curve\\\": 180, \\\"color\\\": \\\"3377AE\\\", \\\"cGroup\\\": [\\\"redKO\\\"]}, {\\\"v0\\\": 22, \\\"v1\\\": 25, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 6, \\\"v1\\\": 21, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 25, \\\"v1\\\": 7, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 26, \\\"v1\\\": 27, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 28, \\\"v1\\\": 29, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 28, \\\"v1\\\": 30, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 31, \\\"v1\\\": 32, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 32, \\\"v1\\\": 33, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 33, \\\"v1\\\": 34, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 34, \\\"v1\\\": 31, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 35, \\\"v1\\\": 36, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 35, \\\"v1\\\": 37, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 39, \\\"v1\\\": 38, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 40, \\\"v1\\\": 41, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 42, \\\"v1\\\": 43, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 44, \\\"v1\\\": 45, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 44, \\\"v1\\\": 46, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 45, \\\"v1\\\": 47, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 48, \\\"v1\\\": 49, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 50, \\\"v1\\\": 51, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 51, \\\"v1\\\": 52, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 52, \\\"v1\\\": 53, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 54, \\\"v1\\\": 55, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 56, \\\"v1\\\": 58, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 57, \\\"v1\\\": 58, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 58, \\\"v1\\\": 59, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 60, \\\"v1\\\": 61, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 61, \\\"v1\\\": 62, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 62, \\\"v1\\\": 63, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 64, \\\"v1\\\": 65, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 65, \\\"v1\\\": 66, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 66, \\\"v1\\\": 67, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 67, \\\"v1\\\": 68, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 68, \\\"v1\\\": 69, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 70, \\\"v1\\\": 71, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 71, \\\"v1\\\": 72, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 72, \\\"v1\\\": 73, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 74, \\\"v1\\\": 75, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 74, \\\"v1\\\": 76, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 78, \\\"v1\\\": 77, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 79, \\\"v1\\\": 80, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 81, \\\"v1\\\": 82, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 83, \\\"v1\\\": 84, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 85, \\\"v1\\\": 86, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 87, \\\"v1\\\": 88, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 89, \\\"v1\\\": 90, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 91, \\\"v1\\\": 92, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 93, \\\"v1\\\": 94, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 95, \\\"v1\\\": 96, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 97, \\\"v1\\\": 98, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 99, \\\"v1\\\": 100, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 101, \\\"v1\\\": 102, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 103, \\\"v1\\\": 104, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 105, \\\"v1\\\": 106, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 107, \\\"v1\\\": 108, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 109, \\\"v1\\\": 110, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 111, \\\"v1\\\": 112, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 113, \\\"v1\\\": 114, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 115, \\\"v1\\\": 116, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 117, \\\"v1\\\": 118, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 119, \\\"v1\\\": 120, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 121, \\\"v1\\\": 122, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 123, \\\"v1\\\": 124, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 125, \\\"v1\\\": 126, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 127, \\\"v1\\\": 128, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 129, \\\"v1\\\": 130, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 131, \\\"v1\\\": 132, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 133, \\\"v1\\\": 134, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 135, \\\"v1\\\": 136, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 137, \\\"v1\\\": 138, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 139, \\\"v1\\\": 140, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 141, \\\"v1\\\": 142, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 143, \\\"v1\\\": 144, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 145, \\\"v1\\\": 146, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 147, \\\"v1\\\": 148, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 149, \\\"v1\\\": 150, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 151, \\\"v1\\\": 152, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 153, \\\"v1\\\": 154, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 155, \\\"v1\\\": 156, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 157, \\\"v1\\\": 158, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 159, \\\"v1\\\": 160, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 161, \\\"v1\\\": 162, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 163, \\\"v1\\\": 164, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 165, \\\"v1\\\": 166, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 167, \\\"v1\\\": 168, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 169, \\\"v1\\\": 170, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 171, \\\"v1\\\": 172, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 173, \\\"v1\\\": 174, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 175, \\\"v1\\\": 176, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 177, \\\"v1\\\": 178, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}], \\\"planes\\\": [{\\\"normal\\\": [0, 1], \\\"dist\\\": -334, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [0, -1], \\\"dist\\\": -334, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [1, 0], \\\"dist\\\": -748, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [-1, 0], \\\"dist\\\": -748, \\\"trait\\\": \\\"pb\\\"}], \\\"goals\\\": [{\\\"p0\\\": [-665.5, -79.2], \\\"p1\\\": [-665.5, 79.2], \\\"team\\\": \\\"red\\\"}, {\\\"p0\\\": [665.5, -79.2], \\\"p1\\\": [665.5, 79.2], \\\"team\\\": \\\"blue\\\"}], \\\"discs\\\": [{\\\"pos\\\": [0, 0], \\\"cGroup\\\": [\\\"ball\\\", \\\"kick\\\", \\\"score\\\"], \\\"radius\\\": 6.4, \\\"color\\\": \\\"FFEA00\\\", \\\"bCoef\\\": 0.4, \\\"invMass\\\": 1.5}, {\\\"pos\\\": [-660, -79], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"CE9E9E\\\"}, {\\\"pos\\\": [-660, 79], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"CE9E9E\\\"}, {\\\"pos\\\": [660, -79], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"9EAFCE\\\"}, {\\\"pos\\\": [660, 79], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"9EAFCE\\\"}], \\\"ballPhysics\\\": \\\"disc0\\\", \\\"playerPhysics\\\": {\\\"bCoef\\\": 0, \\\"acceleration\\\": 0.11, \\\"kickingAcceleration\\\": 0.083}, \\\"traits\\\": {\\\"v\\\": {\\\"cMask\\\": [\\\"\\\"]}, \\\"bb\\\": {\\\"cMask\\\": [\\\"ball\\\"], \\\"bias\\\": 99, \\\"color\\\": \\\"1E252A\\\"}, \\\"pb\\\": {\\\"bCoef\\\": 1, \\\"cMask\\\": [\\\"all\\\"], \\\"bias\\\": 99}, \\\"nc\\\": {\\\"cMask\\\": [\\\"\\\"], \\\"color\\\": \\\"737573\\\"}, \\\"p\\\": {\\\"radius\\\": 5, \\\"invMass\\\": 0}, \\\"n\\\": {\\\"bCoef\\\": 0.1, \\\"cMask\\\": [\\\"ball\\\"], \\\"bias\\\": 3, \\\"color\\\": \\\"DA4D4B\\\"}, \\\"ko\\\": {\\\"bCoef\\\": 0.1, \\\"cGroup\\\": [\\\"redKO\\\", \\\"blueKO\\\"], \\\"cMask\\\": [\\\"red\\\", \\\"blue\\\"], \\\"color\\\": \\\"737573\\\"}}}\", \"5\": \"{\\\"name\\\": \\\"\\ud83e\\udd69 K\\u00f6fteci Yusuf Futsal 5v5\\\", \\\"bg\\\": {\\\"type\\\": \\\"hockey\\\"}, \\\"width\\\": 950, \\\"height\\\": 410, \\\"vertexes\\\": [{\\\"x\\\": -750, \\\"y\\\": -90, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -750, \\\"y\\\": 90, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -760, \\\"y\\\": -90, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -780, \\\"y\\\": 70, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -780, \\\"y\\\": -70, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -760, \\\"y\\\": 90, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 750, \\\"y\\\": -90, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 750, \\\"y\\\": 90, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 760, \\\"y\\\": -90, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 780, \\\"y\\\": 70, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 780, \\\"y\\\": -70, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 760, \\\"y\\\": 90, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -750, \\\"y\\\": -315, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -750, \\\"y\\\": 315, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 750, \\\"y\\\": 315, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 750, \\\"y\\\": -315, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -350, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -80, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": -380, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 80, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -750, \\\"y\\\": -350, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 750, \\\"y\\\": -350, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -750, \\\"y\\\": 350, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 350, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 0, \\\"y\\\": 380, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 750, \\\"y\\\": 350, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -117, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -117, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -117, \\\"y\\\": 261, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -105, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -105, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -99, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -87, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -87, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -99, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -81, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -81, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -69, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -73, \\\"y\\\": 261, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -81, \\\"y\\\": 261, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -63, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -51, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -57, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -57, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -45, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -45, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -33, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -33, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -45, \\\"y\\\": 261, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -37, \\\"y\\\": 261, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -15, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -27, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -27, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -15, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -3, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -3, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 27, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 39, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 33, \\\"y\\\": 261, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 33, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 45, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 45, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 57, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 57, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 75, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 63, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 63, \\\"y\\\": 261, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 75, \\\"y\\\": 261, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 75, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 63, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 81, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 81, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 93, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 93, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 99, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 99, \\\"y\\\": 270, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 111, \\\"y\\\": 252, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 107, \\\"y\\\": 261, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 99, \\\"y\\\": 261, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -114.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -114.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -102.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -102.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -114.0, \\\"y\\\": -261.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -102.0, \\\"y\\\": -261.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -96.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -84.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -84.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -84.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -84.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -96.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -96.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -96.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -66.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -78.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -78.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -78.0, \\\"y\\\": -261.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -78.0, \\\"y\\\": -261.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -66.0, \\\"y\\\": -261.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -66.0, \\\"y\\\": -261.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -66.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -66.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -78.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -72.0, \\\"y\\\": -250.2, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -72.0, \\\"y\\\": -246.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -60.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -60.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -60.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -60.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48.0, \\\"y\\\": -261.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -48.0, \\\"y\\\": -261.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -54.0, \\\"y\\\": -261.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -42.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -42.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -42.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -42.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -30.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -42.0, \\\"y\\\": -261.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -33.0, \\\"y\\\": -261.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -24.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -24.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -24.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -12.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -6.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -6.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -6.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.5, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.5, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 6.0, \\\"y\\\": -256.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 6.0, \\\"y\\\": -256.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 6.0, \\\"y\\\": -265.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 6.0, \\\"y\\\": -265.5, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.5, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 1.5, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": -6.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 18.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 18.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 15.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 21.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 15.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 21.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 18.0, \\\"y\\\": -276.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 18.0, \\\"y\\\": -273.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 30.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 30.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 30.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 42.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 42.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 42.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 78.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 66.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 66.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 66.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 66.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 78.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 78.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 78.0, \\\"y\\\": -261.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 78.0, \\\"y\\\": -261.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 72.0, \\\"y\\\": -261.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 84.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 96.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 96.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 96.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 96.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 84.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 84.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 84.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 87.0, \\\"y\\\": -276.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 87.0, \\\"y\\\": -273.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 93.0, \\\"y\\\": -276.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 93.0, \\\"y\\\": -273.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 102.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 114.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 108.0, \\\"y\\\": -270.0, \\\"trait\\\": \\\"v\\\"}, {\\\"x\\\": 108.0, \\\"y\\\": -252.0, \\\"trait\\\": \\\"v\\\"}], \\\"segments\\\": [{\\\"v0\\\": 0, \\\"v1\\\": 1, \\\"trait\\\": \\\"nc\\\"}, {\\\"v0\\\": 0, \\\"v1\\\": 2, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 4, \\\"v1\\\": 3, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 5, \\\"v1\\\": 1, \\\"trait\\\": \\\"n\\\"}, {\\\"v0\\\": 2, \\\"v1\\\": 4, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90}, {\\\"v0\\\": 3, \\\"v1\\\": 5, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90}, {\\\"v0\\\": 7, \\\"v1\\\": 6, \\\"trait\\\": \\\"nc\\\"}, {\\\"v0\\\": 8, \\\"v1\\\": 6, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 9, \\\"v1\\\": 10, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 7, \\\"v1\\\": 11, \\\"trait\\\": \\\"n\\\", \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 10, \\\"v1\\\": 8, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90, \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 11, \\\"v1\\\": 9, \\\"trait\\\": \\\"n\\\", \\\"curve\\\": -90, \\\"color\\\": \\\"3377AE\\\"}, {\\\"v0\\\": 12, \\\"v1\\\": 13, \\\"trait\\\": \\\"nc\\\", \\\"curve\\\": 180}, {\\\"v0\\\": 14, \\\"v1\\\": 15, \\\"trait\\\": \\\"nc\\\", \\\"curve\\\": 180}, {\\\"v0\\\": 16, \\\"v1\\\": 17, \\\"trait\\\": \\\"ko\\\"}, {\\\"v0\\\": 16, \\\"v1\\\": 18, \\\"trait\\\": \\\"ko\\\", \\\"vis\\\": false}, {\\\"v0\\\": 19, \\\"v1\\\": 17, \\\"trait\\\": \\\"ko\\\", \\\"curve\\\": 180, \\\"color\\\": \\\"DA4D4B\\\", \\\"cGroup\\\": [\\\"blueKO\\\"]}, {\\\"v0\\\": 21, \\\"v1\\\": 20, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 20, \\\"v1\\\": 0, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 1, \\\"v1\\\": 22, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 23, \\\"v1\\\": 19, \\\"trait\\\": \\\"ko\\\"}, {\\\"v0\\\": 23, \\\"v1\\\": 24, \\\"trait\\\": \\\"ko\\\", \\\"vis\\\": false}, {\\\"v0\\\": 17, \\\"v1\\\": 19, \\\"trait\\\": \\\"ko\\\", \\\"curve\\\": 180, \\\"color\\\": \\\"3377AE\\\", \\\"cGroup\\\": [\\\"redKO\\\"]}, {\\\"v0\\\": 22, \\\"v1\\\": 25, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 6, \\\"v1\\\": 21, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 25, \\\"v1\\\": 7, \\\"trait\\\": \\\"bb\\\"}, {\\\"v0\\\": 26, \\\"v1\\\": 27, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 28, \\\"v1\\\": 29, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 28, \\\"v1\\\": 30, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 31, \\\"v1\\\": 32, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 32, \\\"v1\\\": 33, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 33, \\\"v1\\\": 34, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 34, \\\"v1\\\": 31, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 35, \\\"v1\\\": 36, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 35, \\\"v1\\\": 37, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 39, \\\"v1\\\": 38, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 40, \\\"v1\\\": 41, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 42, \\\"v1\\\": 43, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 44, \\\"v1\\\": 45, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 44, \\\"v1\\\": 46, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 45, \\\"v1\\\": 47, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 48, \\\"v1\\\": 49, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 50, \\\"v1\\\": 51, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 51, \\\"v1\\\": 52, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 52, \\\"v1\\\": 53, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 54, \\\"v1\\\": 55, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 56, \\\"v1\\\": 58, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 57, \\\"v1\\\": 58, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 58, \\\"v1\\\": 59, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 60, \\\"v1\\\": 61, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 61, \\\"v1\\\": 62, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 62, \\\"v1\\\": 63, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 64, \\\"v1\\\": 65, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 65, \\\"v1\\\": 66, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 66, \\\"v1\\\": 67, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 67, \\\"v1\\\": 68, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 68, \\\"v1\\\": 69, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 70, \\\"v1\\\": 71, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 71, \\\"v1\\\": 72, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 72, \\\"v1\\\": 73, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 74, \\\"v1\\\": 75, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 74, \\\"v1\\\": 76, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 78, \\\"v1\\\": 77, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FACC15\\\"}, {\\\"v0\\\": 79, \\\"v1\\\": 80, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 81, \\\"v1\\\": 82, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 83, \\\"v1\\\": 84, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 85, \\\"v1\\\": 86, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 87, \\\"v1\\\": 88, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 89, \\\"v1\\\": 90, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 91, \\\"v1\\\": 92, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 93, \\\"v1\\\": 94, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 95, \\\"v1\\\": 96, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 97, \\\"v1\\\": 98, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 99, \\\"v1\\\": 100, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 101, \\\"v1\\\": 102, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 103, \\\"v1\\\": 104, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 105, \\\"v1\\\": 106, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 107, \\\"v1\\\": 108, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 109, \\\"v1\\\": 110, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 111, \\\"v1\\\": 112, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 113, \\\"v1\\\": 114, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 115, \\\"v1\\\": 116, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 117, \\\"v1\\\": 118, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 119, \\\"v1\\\": 120, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 121, \\\"v1\\\": 122, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 123, \\\"v1\\\": 124, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 125, \\\"v1\\\": 126, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 127, \\\"v1\\\": 128, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 129, \\\"v1\\\": 130, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 131, \\\"v1\\\": 132, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 133, \\\"v1\\\": 134, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 135, \\\"v1\\\": 136, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 137, \\\"v1\\\": 138, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 139, \\\"v1\\\": 140, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 141, \\\"v1\\\": 142, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 143, \\\"v1\\\": 144, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 145, \\\"v1\\\": 146, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 147, \\\"v1\\\": 148, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 149, \\\"v1\\\": 150, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 151, \\\"v1\\\": 152, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 153, \\\"v1\\\": 154, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 155, \\\"v1\\\": 156, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 157, \\\"v1\\\": 158, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 159, \\\"v1\\\": 160, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 161, \\\"v1\\\": 162, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 163, \\\"v1\\\": 164, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 165, \\\"v1\\\": 166, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 167, \\\"v1\\\": 168, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 169, \\\"v1\\\": 170, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 171, \\\"v1\\\": 172, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 173, \\\"v1\\\": 174, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 175, \\\"v1\\\": 176, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}, {\\\"v0\\\": 177, \\\"v1\\\": 178, \\\"trait\\\": \\\"nc\\\", \\\"color\\\": \\\"FF3B6B\\\"}], \\\"planes\\\": [{\\\"normal\\\": [0, 1], \\\"dist\\\": -380, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [0, -1], \\\"dist\\\": -380, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [1, 0], \\\"dist\\\": -850, \\\"trait\\\": \\\"pb\\\"}, {\\\"normal\\\": [-1, 0], \\\"dist\\\": -850, \\\"trait\\\": \\\"pb\\\"}], \\\"goals\\\": [{\\\"p0\\\": [-756.25, -90.0], \\\"p1\\\": [-756.25, 90.0], \\\"team\\\": \\\"red\\\"}, {\\\"p0\\\": [756.25, -90.0], \\\"p1\\\": [756.25, 90.0], \\\"team\\\": \\\"blue\\\"}], \\\"discs\\\": [{\\\"pos\\\": [0, 0], \\\"cGroup\\\": [\\\"ball\\\", \\\"kick\\\", \\\"score\\\"], \\\"radius\\\": 6.4, \\\"color\\\": \\\"FFEA00\\\", \\\"bCoef\\\": 0.4, \\\"invMass\\\": 1.5}, {\\\"pos\\\": [-750, -90], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"CE9E9E\\\"}, {\\\"pos\\\": [-750, 90], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"CE9E9E\\\"}, {\\\"pos\\\": [750, -90], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"9EAFCE\\\"}, {\\\"pos\\\": [750, 90], \\\"trait\\\": \\\"p\\\", \\\"color\\\": \\\"9EAFCE\\\"}], \\\"ballPhysics\\\": \\\"disc0\\\", \\\"playerPhysics\\\": {\\\"bCoef\\\": 0, \\\"acceleration\\\": 0.11, \\\"kickingAcceleration\\\": 0.083}, \\\"traits\\\": {\\\"v\\\": {\\\"cMask\\\": [\\\"\\\"]}, \\\"bb\\\": {\\\"cMask\\\": [\\\"ball\\\"], \\\"bias\\\": 99, \\\"color\\\": \\\"1E252A\\\"}, \\\"pb\\\": {\\\"bCoef\\\": 1, \\\"cMask\\\": [\\\"all\\\"], \\\"bias\\\": 99}, \\\"nc\\\": {\\\"cMask\\\": [\\\"\\\"], \\\"color\\\": \\\"737573\\\"}, \\\"p\\\": {\\\"radius\\\": 5, \\\"invMass\\\": 0}, \\\"n\\\": {\\\"bCoef\\\": 0.1, \\\"cMask\\\": [\\\"ball\\\"], \\\"bias\\\": 3, \\\"color\\\": \\\"DA4D4B\\\"}, \\\"ko\\\": {\\\"bCoef\\\": 0.1, \\\"cGroup\\\": [\\\"redKO\\\", \\\"blueKO\\\"], \\\"cMask\\\": [\\\"red\\\", \\\"blue\\\"], \\\"color\\\": \\\"737573\\\"}}}\"};\n\n    var room = targetHB({\n        roomName: \"🥩 KÖFTECİ YUSUF FUTSAL (%100 DANA ETİ GARANTİLİ) [1v1 - 5v5]\",\n        playerName: \"🥩 Köfteci Yusuf\",\n        maxPlayers: 16,\n        public: true,\n        token: \"{token}\"\n    });\n\n    var ADMIN_PASSWORD = \"kofteciyusuf123\";\n    var admins = new Set();\n    var blacklist = new Set();\n    var playerStats = {};\n    var afkList = new Set();\n    var mutedPlayers = new Set();\n\n    var matchGoals = {};\n    var matchAssists = {};\n    var matchOwnGoals = {};\n\n    var currentMapTier = 0;\n    var lastBallKicker = null;\n    var secondLastBallKicker = null;\n    var gameActive = false;\n    var lastWinnerTeam = 0;\n    var currentStreak = 0;\n    var overtimeActive = false;\n    var isTeamsLocked = false;\n\n    // --- EN AĞIR VE GERÇEKÇİ HALISAHA KÜFÜR & RACON HAVUZLARI ---\n    var goalReactions = [\n        \"ANANI AVRADINI GELMİŞİNİ GEÇMİŞİNİ SİKEYİM O NASIL BİR ŞUTTU LAN!\",\n        \"DOKSANIN TOZUNU ALDI AMINA KOYAYIM KALECİ BALON GİBİ PATLADI OROSPU ÇOCUĞU!\",\n        \"KALECİ KELİNİ GELMİŞİNİ SİKEYİM ARSA MI BAKIYORSUN ORADAN, UZANSANA PİÇ KURUSU!\",\n        \"ÖYLE BİR VURDU Kİ AĞLAR PARAMPARÇA OLDU AMINA KOYDUĞUMUN EVLADI İZLE ANCA!\",\n        \"DEFANSA BAK BEYNİNİ SİKTİĞİMİN SALAKLARI ADAMA KIRMIZI HALI SERDİLER AMK!\",\n        \"SÜLALESİNİ SİKTİĞİMİN TOPU ÖYLE BİR GİRDİ Kİ KÖFTECİ YUSUF BİLE ŞAŞTI KALDI AMK!\",\n        \"ADAM TEK BAŞINA BÜTÜN TAKIMI İPE DİZDİ AMINA KODUMUN BECERİKSİZLERİ!\",\n        \"KALECİYE BAK MANAVDAN KARPUZ SEÇER GİBİ İZLİYOR ANASINI AVRADINI SİKTİĞİM!\",\n        \"ALLAHSIZ ÖYLE BİR ÇAKTI Kİ KALENİN ANASI AĞLADI AMINA KOYAYIM!\",\n        \"AĞLA DEFANS AĞLA! SÜZGEÇ ETTİK SİZİ AMINA KOYDUĞUMUN DÖLLERİ!\",\n        \"BÖYLE BİR SAPLAMA YOK AMK DÜMDÜZ ETTİ HERİF SİZİ DEFOLUN GİDİN!\",\n        \"KALECİ EMBESİL GİBİ BAKTI KALDI AMINA KODUMUN SAKAT ÖZÜRLÜSÜ!\",\n        \"SENİN GİBİ KALECİNİN KRAMPONUNU DA LİSANSINI DA SİKEYİM BEN!\",\n        \"YOK BÖYLE BİR BAL ANASINI SİKEYİM ÇATALA TAKTI OROSPU ÇOCUĞU!\",\n        \"DEFANS UYUYOR KALECİ ÖLMÜŞ, SİZİN OYNAYACAĞINIZ OYUNUN ANASINI SİKEYİM!\",\n        \"BEYİNSİZLER SÜRÜSÜ KALEYİ BOMBOŞ BIRAKMIŞLAR ANASINI SATTIĞIMIN MALLARI!\",\n        \"TOP GİRDİKTEN 3 GÜN SONRA ATLADI KALECİ YEDİĞİN EKMEĞİ SİKEYİM SENİN!\",\n        \"ADAM RESMEN KRAMPONUNUN UCUNA KADAR SÖVDÜ ÇAKTI GOLÜ AMK!\",\n        \"DEFANSIN ANASINI AVRADINI SİKEYİM BOŞ ÇUVAL GİBİ İZLİYORLAR ANCA!\",\n        \"BU GOLÜ YİYEN TAKIMIN KAPTANI GİTSİN KUMDA KÖFTE YAPSIN AMK!\"\n    ];\n\n    var ownGoalReactions = [\n        \"SENİN AYAĞINI SİKEYİM GERİZEKALI O KALE BİZİMDİ OROSPU ÇOCUĞU!\",\n        \"KÖR GÖZÜNÜ SİKEYİM HANGİ KALEYE VURUYORSUN ANASINI SİKTİĞİMİN EMBESİLİ!\",\n        \"SATTI PİÇ KURUSU MAÇI GÖZ GÖRE GÖRE SATTI AMK CASUSU!\",\n        \"BEYNİNİ SİKTİĞİMİN GERİZEKALISI TOPU KENDİ AĞLARIMIZA DÖŞEDİ PİÇ!\",\n        \"SENİN OYNAYACAĞIN OYUNUN GELMİŞİNİ GEÇMİŞİNİ SİKEYİM DEFOL GİT MAÇTAN!\",\n        \"KENDİ KALESİNE ATTI GERZEK AMK DÜŞMANA GEREK YOK BİZİMKİLER YETİYOR!\",\n        \"KAFANI SİKEYİM SENİN KRAMPONUNA TÜKÜREYİM SAKAT OROSPU EVLADI!\",\n        \"AMINA KODUMUN AJANI GİT RAKİP TAKIMDA OYNA BARİ BELLİ ETME BU KADAR!\",\n        \"UŞAK RESMEN KENDİ KALESİNİ BOMBALADI BÖYLE BİR SALAKLIK YOK AMK!\",\n        \"SENİN SOL AYAĞINI DA SAĞ AYAĞINI DA KAFANI DA SİKEYİM KÖFTE BEYİNLİ PİÇ!\"\n    ];\n\n    var winReactions = [\n        \"EZDİK GEÇTİK AMINA KOYAYIM AĞLAMAYIN SİKTİRİN GİDİN DIŞARI!\",\n        \"SÜZGEÇ ETTİK SİZİ AMK EVLATLARI GİDİN BİRAZ KUMDA OYNAYIN!\",\n        \"HAK EDEN SİKTİ ATTI, SIRADAKİ KURBANLAR GELSİN!\",\n        \"HEZİMET AMINA KOYAYIM BÖYLE DAYAK GÖRÜLMEDİ, HADİ YALLAH İZLEYİCİYE!\",\n        \"TOKATLANDINIZ AMINA KOYAYIM DAĞILIN ŞİMDİ SIRADAKİ TAKIM GELSİN!\",\n        \"BİLEĞİMİZİ BÜKECEK BABAYİĞİT ÇIKMADI AMINA KOYAYIM BİR DAHA GELMEYİN!\"\n    ];\n\n    // --- TEKRARSIZ KÜFÜR MOTORU: torba sistemi, aynı laf torba bitmeden tekrar gelmez ---\n    var exclaims = [\n        \"VAY APOYU SİKEYİM!\", \"VAY ABBANIN ŞARAP ÇANAĞINI SİKEYİM!\", \"VAY APONUN TESPİHİNİ SİKEYİM!\",\n        \"HAY ABBANIN RAKI KADEHİNİ SİKEYİM!\", \"VAY KÖFTECİNİN MANGALINI SİKEYİM!\", \"OHA AMINA KOYAYIM!\",\n        \"VAY MAHALLE MUHTARININ MÜHRÜNÜ SİKEYİM!\", \"HAY ÇAYCININ DEMLİĞİNİ SİKEYİM!\", \"VAY DEDENİN TAKMA DİŞİNİ SİKEYİM!\",\n        \"VAY BACANAĞIN PAZAR TERLİĞİNİ SİKEYİM!\", \"HAY ENİŞTENİN DOLMUŞ PLAKASINI SİKEYİM!\", \"VAY APOYU DA ABBAYI DA SİKEYİM!\",\n        \"VAY HALANIN ÇEYİZ SANDIĞINI SİKEYİM!\", \"LAN NOLUYO AMK!\", \"VAY AMCANIN TAKSİMETRESİNİ SİKEYİM!\",\n        \"HAY KAHVEDEKİ OKEY TAŞINI SİKEYİM!\", \"VAY ABBANIN ŞARAP ÇANAĞINI DA TIRŞİ KAVANOZUNU DA SİKEYİM!\",\n        \"VAY ANASINI SATAYIM!\", \"HAY SÜLALENİN DÜĞÜN KASEDİNİ SİKEYİM!\", \"VAY APONUN BIYIĞINI SİKEYİM!\"\n    ];\n    var reactPools = {\n        goal: [\n            \"{s} ÖYLE BİR ÇAKTI Kİ AĞLAR İSTİFA DİLEKÇESİ VERDİ!\",\n            \"KALECİ OLAYI TV'DEN İZLER GİBİ İZLEDİ, KUMANDAYI DA SİKEYİM!\",\n            \"DEFANS NEREDE LAN? HEPSİ KÖFTE SIRASINA MI GİRDİ AMK!\",\n            \"{s} TOPU DOKSANA ÇİVİLEDİ, KALECİ HALA HAVAYA ATLIYOR AMINA KOYAYIM!\",\n            \"BU DEFANSI BABAANNEM YÜRÜTEÇLE GEÇER AMK!\",\n            \"KALECİYE MAAŞ VERENİN DE CÜZDANINI SİKEYİM!\",\n            \"{s} SİZİ ÇİĞ KÖFTE GİBİ YOĞURDU, ACISINI DA KOYDU AMK!\",\n            \"AĞLARIN İPİNİ SİKEYİM, PARAMPARÇA OLDU!\",\n            \"DEFANS ÇİZGİSİ DEĞİL MAHALLE MUHABBETİ BU AMINA KOYAYIM!\",\n            \"{s} ATTI, KALECİ BELEDİYE OTOBÜSÜ GİBİ GEÇ GELDİ!\",\n            \"GOOOL! RAKİP TAKIM GİTSİN TAVLA OYNASIN AMK!\",\n            \"SİZİN SAVUNMANIZ SÜZGEÇ, KALECİNİZ KEVGİR, KAPTANINIZ ZAYİ!\",\n            \"KALECİ YERE YATTI, TOP ÜSTÜNDEN GEÇTİ, GURURU DA GİTTİ AMK!\",\n            \"{s} BU GOLÜ ATTI, RAKİP TAKIMIN MAHALLEDEKİ İTİBARINI SİKTİ!\",\n            \"BU NE ŞUT LAN, BALKONDAKİ ÇAMAŞIRLAR KURUDU!\",\n            \"DEFANS KÖŞE BAŞINDA ÇEKİRDEK ÇİTLİYOR SANKİ AMINA KOYAYIM!\"\n        ],\n        ownGoal: [\n            \"{s} KENDİ KALESİNE ATTI, KAFASINDAKİ TEK NÖRONU SİKEYİM!\",\n            \"{s} RAKİBE MAAŞLI ÇALIŞIYOR, BORDROSUNU SİKEYİM!\",\n            \"O KALE BİZİM LAN GERİZEKALI, PUSULANI DA SİKEYİM!\",\n            \"{s} TOPU KENDİ AĞLARINA DÖŞEDİ, AYAĞINA GPS TAKSINLAR AMK!\",\n            \"DÜŞMAN LAZIM DEĞİL, {s} TEK BAŞINA YETİYOR AMINA KOYAYIM!\",\n            \"{s} OYUNU SATTI, PARAYI DA KÖFTECİDE YEDİ PİÇ!\",\n            \"BU ADAMIN KRAMPONUNU YAKIN, KÜLLERİNİ DE DENİZE SAVURUN!\",\n            \"{s}, KALECİNE ÖZÜR BORCUN VAR, ÖNCE DE ANANA!\"\n        ],\n        save: [\n            \"{k} KALEDE DUVAR ÖRDÜ, {s} DUVARA TOSLADI AMK!\",\n            \"{k} O TOPU ÇIKARDI, {s}'İN GURURUNU DA ÇIKARDI!\",\n            \"{s} ŞUTU ÇAKTI, {k} CEBİNE KOYDU, HADİ YALLAH!\",\n            \"{k} AHTAPOT MU LAN, KAÇ ELİ VAR BU ADAMIN!\",\n            \"{s}, O ŞUTU ANANA ÇEKSEN O BİLE TUTARDI, {k} TABİİ Kİ TUTACAK!\",\n            \"{k} KURTARDI! {s} GİTSİN MANDALİNA TOPLASIN!\",\n            \"{k} REFLEKSLERİ KEDİ GİBİ, {s} İSE YAŞLI TEKİR GİBİ VURDU!\",\n            \"{s}'İN ŞUTU {k}'NIN ÖNÜNDE ERİDİ GİTTİ, DONDURMA MI LAN BU!\",\n            \"{k} BUGÜN KALEYE KİLİT VURMUŞ, {s} ANAHTARI KAYBETMİŞ AMK!\",\n            \"{k} ÖNÜNE YATTI, {s}'İN HAYALLERİNİ DE YATIRDI!\"\n        ],\n        miss: [\n            \"{s} KALEYİ DEĞİL KORNER BAYRAĞINI HEDEFLEMİŞ AMK!\",\n            \"{s} BİR SANTİM İÇERİ VURSA GOL, AYAĞINDAKİ CETVELİ SİKEYİM!\",\n            \"AZ FARKLA DIŞARI! {s}'İN NİŞANCILIĞI KÖR TOPAL!\",\n            \"{s}, GÖZLÜKÇÜYE GİT, KALE ORADA DURUYORDU AMK!\",\n            \"TOP KALEYİ YALADI GİTTİ, {s}'İN ŞANSINI SİKEYİM!\"\n        ],\n        win: [\n            \"EZDİK GEÇTİK, AĞLAMAYIN SİKTİRİN GİDİN İZLEYİCİYE!\",\n            \"SÜZGEÇ ETTİK SİZİ, GİDİN BİRAZ KUMDA OYNAYIN!\",\n            \"HAK EDEN KAZANDI, SIRADAKİ KURBANLAR GELSİN!\",\n            \"HEZİMET! BÖYLE DAYAK MAHALLE TARİHİNDE GÖRÜLMEDİ!\",\n            \"TOKATLANDINIZ, ŞİMDİ GİDİN ANNENİZE ŞİKAYET EDİN!\",\n            \"BİLEĞİMİZİ BÜKECEK BABAYİĞİT DAHA DOĞMADI AMK!\",\n            \"KAYBEDEN TAKIM KÖFTECİDE BULAŞIK YIKASIN, HESAP ONLARDAN!\"\n        ]\n    };\n    var bags = {};\n    function drawFromBag(key, arr) {\n        if (!bags[key] || bags[key].length === 0) {\n            var idx = arr.map(function(_, i) { return i; });\n            for (var i = idx.length - 1; i > 0; i--) {\n                var j = Math.floor(Math.random() * (i + 1));\n                var tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp;\n            }\n            if (bags[key + \"_last\"] !== undefined && idx.length > 1 && idx[idx.length - 1] === bags[key + \"_last\"]) {\n                idx.unshift(idx.pop());\n            }\n            bags[key] = idx;\n        }\n        var k = bags[key].pop();\n        bags[key + \"_last\"] = k;\n        return arr[k];\n    }\n    function react(type, names) {\n        var pool = (reactPools[type] || []).concat(type === \"goal\" ? goalReactions : type === \"ownGoal\" ? ownGoalReactions : type === \"win\" ? winReactions : []);\n        var line = drawFromBag(type, pool);\n        names = names || {};\n        line = line.replace(/\\{s\\}/g, (names.s || \"BU ADAM\").toLocaleUpperCase(\"tr-TR\")).replace(/\\{k\\}/g, (names.k || \"KALECİ\").toLocaleUpperCase(\"tr-TR\"));\n        if (Math.random() < 0.55) line = drawFromBag(\"exclaim\", exclaims) + \" \" + line;\n        return line;\n    }\n\n    function getRandom(arr) { return arr[Math.floor(Math.random() * arr.length)]; }\n    function sendAnnouncement(msg, targetId = null, color = 0xFFFFFF, style = \"bold\", sound = 1) {\n        try { room.sendAnnouncement(msg, targetId, color, style, sound); } catch(e) {}\n    }\n    function sendInfo(msg, targetId = null) { sendAnnouncement(\"ℹ️ \" + msg, targetId, 0x00E5FF, \"normal\", 1); }\n    function sendSuccess(msg, targetId = null) { sendAnnouncement(\"✅ \" + msg, targetId, 0x00FF7F, \"bold\", 1); }\n    function sendError(msg, targetId = null) { sendAnnouncement(\"❌ \" + msg, targetId, 0xFF3333, \"italic\", 1); }\n    function sendArgo(msg) { sendAnnouncement(\"🗣️ \" + msg, null, 0xFF2222, \"bold\", 1); }\n\n    function getStats(player) {\n        var key = player.auth || player.name;\n        if (!playerStats[key]) {\n            playerStats[key] = {\n                name: player.name,\n                auth: player.auth,\n                goals: 0,\n                assists: 0,\n                ownGoals: 0,\n                wins: 0,\n                losses: 0,\n                matches: 0,\n                mvp: 0,\n                streak: 0,\n                bestStreak: 0\n            };\n        }\n        playerStats[key].name = player.name;\n        return playerStats[key];\n    }\n\n    function getRank(st) {\n        if (st.wins >= 50) return \"🐐 [Yusuf Reis]\";\n        if (st.wins >= 30) return \"👑 [Köfte Kralı]\";\n        if (st.wins >= 15) return \"🔥 [Usta Köfteci]\";\n        if (st.wins >= 8)  return \"🥩 [Kasap]\";\n        if (st.wins >= 3)  return \"🍖 [Izgaracı]\";\n        return \"🌱 [Çırak]\";\n    }\n\n    var activeAnimTimeouts = [];\n    var activeAnimIntervals = [];\n\n    function addAnimTimeout(fn, delay) {\n        var tid = setTimeout(fn, delay);\n        activeAnimTimeouts.push(tid);\n        return tid;\n    }\n\n    function addAnimInterval(fn, delay) {\n        var iid = setInterval(fn, delay);\n        activeAnimIntervals.push(iid);\n        return iid;\n    }\n\n    function clearAllAnimations() {\n        activeAnimTimeouts.forEach(clearTimeout);\n        activeAnimTimeouts = [];\n        activeAnimIntervals.forEach(clearInterval);\n        activeAnimIntervals = [];\n\n        try {\n            var players = room.getPlayerList();\n            players.forEach(function(p) {\n                if (p.id !== 0) {\n                    room.setPlayerAvatar(p.id, null);\n                    room.setPlayerDiscProperties(p.id, { radius: 15, color: -1, damping: 0.96 });\n                }\n            });\n            room.setDiscProperties(0, { color: 0xFFEA00, radius: 6.4 });\n        } catch(e) {}\n    }\n\n    room.setScoreLimit(5);\n    room.setTimeLimit(3);\n\n    function updateStadiumByPlayerCount(targetTier) {\n        if (targetTier < 1) targetTier = 1;\n        if (targetTier > 5) targetTier = 5;\n\n        if (currentMapTier !== targetTier) {\n            currentMapTier = targetTier;\n            var hbsMap = MAP_POOLS[targetTier];\n            room.stopGame();\n            room.setCustomStadium(hbsMap);\n            sendAnnouncement(\"🏟️ Harita Değiştirildi: \" + targetTier + \"v\" + targetTier + \" Köfteci Yusuf Futsal\", null, 0xFACC15, \"bold\", 1);\n        }\n    }\n\n    function autoBalanceTeams() {\n        if (isTeamsLocked) return;\n        var activePlayers = room.getPlayerList().filter(p => p.id !== 0 && !afkList.has(p.id));\n        var total = activePlayers.length;\n\n        if (total === 0) {\n            room.stopGame();\n            gameActive = false;\n            return;\n        }\n\n        if (total === 1) {\n            updateStadiumByPlayerCount(1);\n            room.setPlayerTeam(activePlayers[0].id, 1);\n            room.stopGame();\n            gameActive = false;\n            sendInfo(\"Rakip bekleniyor... (1v1 için 1 oyuncu daha lazım)\");\n            return;\n        }\n\n        var targetPerTeam = Math.min(5, Math.floor(total / 2));\n        updateStadiumByPlayerCount(targetPerTeam);\n\n        var redPlayers = activePlayers.filter(p => p.team === 1);\n        var bluePlayers = activePlayers.filter(p => p.team === 2);\n        var specs = activePlayers.filter(p => p.team === 0);\n\n        specs.forEach(p => {\n            if (redPlayers.length < targetPerTeam) {\n                room.setPlayerTeam(p.id, 1);\n                redPlayers.push(p);\n            } else if (bluePlayers.length < targetPerTeam) {\n                room.setPlayerTeam(p.id, 2);\n                bluePlayers.push(p);\n            }\n        });\n\n        while (Math.abs(redPlayers.length - bluePlayers.length) > 1) {\n            if (redPlayers.length > bluePlayers.length) {\n                var m = redPlayers.pop();\n                room.setPlayerTeam(m.id, 2);\n                bluePlayers.push(m);\n            } else {\n                var m = bluePlayers.pop();\n                room.setPlayerTeam(m.id, 1);\n                redPlayers.push(m);\n            }\n        }\n\n        var scores = room.getScores();\n        if (!scores || !gameActive) {\n            room.stopGame();\n            room.startGame();\n            gameActive = true;\n            sendSuccess(\"Takımlar eşitlendi (\" + redPlayers.length + \"v\" + bluePlayers.length + \")! Maç Başladı!\");\n        }\n    }\n\n    room.onRoomLink = function(url) {\n        console.log(\"%c==========================================\", \"color: #00FF7F; font-weight: bold;\");\n        console.log(\"%c🥩 KÖFTECİ YUSUF FUTSAL SUNUCUSU YAYINDA! 🥩\", \"color: #00E5FF; font-size: 16px; font-weight: bold;\");\n        console.log(\"%cOda Linki: \" + url, \"color: #FFD700; font-size: 16px; font-weight: bold;\");\n        console.log(\"%c==========================================\", \"color: #00FF7F; font-weight: bold;\");\n    };\n\n    room.onPlayerJoin = function(player) {\n        if (blacklist.has(player.auth) || blacklist.has(player.name.toLowerCase())) {\n            room.kickPlayer(player.id, \"🚫 Kara listedesiniz siktirin gidin!\", true);\n            return;\n        }\n        sendSuccess(\"🥩 Köfteci Yusuf'a hoş geldin, \" + player.name + \"! %100 Dana Eti Garantili! Komutlar: !yardim\", player.id);\n\n        var nonBots = room.getPlayerList().filter(p => p.id !== 0);\n        if (nonBots.length === 1) {\n            room.setPlayerAdmin(player.id, true);\n            admins.add(player.id);\n            sendSuccess(\"İlk müşteri olduğun için Adminlik verildi taşşana kurban.\", player.id);\n        }\n\n        setTimeout(autoBalanceTeams, 1200);\n    };\n\n    room.onPlayerLeave = function(player) {\n        admins.delete(player.id);\n        afkList.delete(player.id);\n        playerAfkWarned.delete(player.id);\n        delete playerLastMove[player.id];\n        setTimeout(autoBalanceTeams, 1200);\n    };\n\n    room.onPlayerBallKick = function(player) {\n        registerTouch(player);\n    };\n\n    room.onPositionsReset = function() {\n        clearAllAnimations();\n        lastBallKicker = null;\n        secondLastBallKicker = null;\n        resetBallTracking();\n    };\n\n    // =========================================================================\n    // ⚽ TOP TAKİP MOTORU: kaleyi bulan şut, kurtarış, kıl payı aut.\n    // =========================================================================\n    var lastBallSpeed = 0;          // km/h hesabı için (tick hızı * 3)\n    var field = null;               // { goalX, goalHalf, posts:[{x,y,r}] }\n    var prevBall = null;            // önceki tick topun durumu\n    var lastToucher = null;         // en son dokunan (vuruş + gövde teması)\n    var shotThreat = null;          // kaleyi bulan şut { defTeam, shooter, speed, tick }\n    var lastSaveAt = -9999, lastMissAt = -9999;\n    var tickNo = 0;\n\n    function resetBallTracking() {\n        prevBall = null;\n        lastToucher = null;\n        shotThreat = null;\n    }\n\n    function loadFieldGeometry() {\n        field = null;\n        try {\n            var posts = [];\n            for (var i = 1; i <= 4; i++) {\n                var d = room.getDiscProperties(i);\n                if (d) posts.push({ x: d.x, y: d.y, r: d.radius || 5 });\n            }\n            if (posts.length === 4) {\n                field = {\n                    posts: posts,\n                    goalX: Math.abs(posts[0].x),\n                    goalHalf: Math.abs(posts[0].y)\n                };\n            }\n        } catch(e) {}\n    }\n\n    function registerTouch(player) {\n        if (!player) return;\n        if (!lastBallKicker || lastBallKicker.id !== player.id) {\n            secondLastBallKicker = lastBallKicker;\n            lastBallKicker = player;\n        }\n        lastToucher = player;\n\n        // Kaleyi bulan şutu savunan takım oyuncusu karşıladıysa => KURTARIŞ\n        if (shotThreat && player.team === shotThreat.defTeam && shotThreat.shooter && shotThreat.shooter.team !== player.team) {\n            var st = shotThreat;\n            shotThreat = null;\n            if (tickNo - lastSaveAt > 90) {\n                lastSaveAt = tickNo;\n                var kmh = Math.round(st.speed * 3 * 12.5);\n                sendAnnouncement(\"🧤 KURTARDI! \" + player.name + \", \" + st.shooter.name + \"'in \" + kmh + \" km/h'lik şutunu çıkardı!\", null, 0x00E5FF, \"bold\", 2);\n                sendArgo(react(\"save\", { s: st.shooter.name, k: player.name }));\n                try {\n                    room.setPlayerAvatar(player.id, \"🧤\");\n                    addAnimTimeout(function() { try { room.setPlayerAvatar(player.id, null); } catch(e) {} }, 1500);\n                } catch(e) {}\n            }\n        }\n    }\n\n    function nearAnyPlayer(ball) {\n        var list = room.getPlayerList();\n        for (var i = 0; i < list.length; i++) {\n            var p = list[i];\n            if (p.team !== 1 && p.team !== 2) continue;\n            var pd = room.getPlayerDiscProperties(p.id);\n            if (!pd) continue;\n            if (Math.hypot(pd.x - ball.x, pd.y - ball.y) <= pd.radius + ball.radius + 1.0) return p;\n        }\n        return null;\n    }\n\n    room.onGameTick = function() {\n        if (!gameActive) return;\n        tickNo++;\n        var ball;\n        try { ball = room.getDiscProperties(0); } catch(e) { return; }\n        if (!ball) return;\n        if (!field) loadFieldGeometry();\n\n        var speed = Math.hypot(ball.xspeed, ball.yspeed);\n        lastBallSpeed = speed * 3;\n\n        // 1) Gövde temaslarını yakala (kale önüne yatan kaleci de \"dokunmuş\" sayılır)\n        var toucher = nearAnyPlayer(ball);\n        if (toucher && (!lastToucher || lastToucher.id !== toucher.id || !prevBall || Math.hypot(prevBall.xspeed - ball.xspeed, prevBall.yspeed - ball.yspeed) > 0.3)) {\n            registerTouch(toucher);\n        }\n\n        if (field && prevBall) {\n            var pSpeed = Math.hypot(prevBall.xspeed, prevBall.yspeed);\n\n            // 3) Kaleyi bulan şut tespiti (çizgiye ulaştığında ağların içine gidiyor mu?)\n            if (!shotThreat && speed > 2.6 && Math.abs(ball.xspeed) > 0.8 && lastToucher) {\n                var dir = ball.xspeed > 0 ? 1 : -1;\n                var lineX = dir * field.goalX;\n                var t = (lineX - ball.x) / ball.xspeed;\n                if (t > 0 && t < 75) {\n                    var yAt = ball.y + ball.yspeed * t;\n                    var defTeam = dir < 0 ? 1 : 2;\n                    if (Math.abs(yAt) < field.goalHalf - 2 && lastToucher.team !== defTeam) {\n                        shotThreat = { defTeam: defTeam, shooter: lastToucher, speed: speed, tick: tickNo };\n                    }\n                }\n            }\n            if (shotThreat && tickNo - shotThreat.tick > 120) shotThreat = null;\n\n            // 4) Kıl payı aut: kale çizgisini direğin hemen dışından geçti\n            if (Math.abs(prevBall.x) <= field.goalX && Math.abs(ball.x) > field.goalX && pSpeed > 3) {\n                var ay = Math.abs(ball.y);\n                if (ay > field.goalHalf + ball.radius && ay < field.goalHalf + 28 && lastToucher && tickNo - lastMissAt > 180) {\n                    var missDef = ball.x < 0 ? 1 : 2;\n                    if (lastToucher.team !== missDef) {\n                        lastMissAt = tickNo;\n                        sendAnnouncement(\"😱 KIL PAYI DIŞARI! \" + lastToucher.name + \" topu kalenin hemen yanından auta yolladı!\", null, 0xFFA500, \"bold\", 1);\n                        sendArgo(react(\"miss\", { s: lastToucher.name }));\n                    }\n                }\n            }\n        }\n\n        prevBall = { x: ball.x, y: ball.y, xspeed: ball.xspeed, yspeed: ball.yspeed };\n    };\n\n    var playerLastMove = {};\n    var playerAfkWarned = new Set();\n\n    setInterval(function() {\n        if (!gameActive) return;\n        var players = room.getPlayerList().filter(p => p.id !== 0 && (p.team === 1 || p.team === 2));\n        var now = Date.now();\n\n        players.forEach(function(p) {\n            if (p.position) {\n                var prev = playerLastMove[p.id];\n                if (!prev) {\n                    playerLastMove[p.id] = { x: p.position.x, y: p.position.y, time: now };\n                } else {\n                    var dist = Math.hypot(p.position.x - prev.x, p.position.y - prev.y);\n                    if (dist > 2.0) {\n                        playerLastMove[p.id] = { x: p.position.x, y: p.position.y, time: now };\n                        playerAfkWarned.delete(p.id);\n                    } else {\n                        var idleSec = (now - prev.time) / 1000;\n                        if (idleSec >= 18 && !playerAfkWarned.has(p.id)) {\n                            playerAfkWarned.add(p.id);\n                            sendInfo(\"⚠️ \" + p.name + \", hareket etmezsen 6 saniye sonra AFK olarak izleyiciye çekileceksin!\", p.id);\n                        } else if (idleSec >= 24) {\n                            sendAnnouncement(\"💤 \" + p.name + \" hareketsiz kaldığı için AFK moduna alındı.\", null, 0xFACC15, \"italic\", 1);\n                            afkList.add(p.id);\n                            room.setPlayerTeam(p.id, 0);\n                            playerAfkWarned.delete(p.id);\n                            delete playerLastMove[p.id];\n                            setTimeout(autoBalanceTeams, 1000);\n                        }\n                    }\n                }\n            }\n        });\n    }, 2500);\n\n    setInterval(function() {\n        if (!gameActive || overtimeActive) return;\n        var scores = room.getScores();\n        if (!scores) return;\n\n        if (scores.timeLimit > 0 && scores.time >= (scores.timeLimit * 60) && scores.red === scores.blue) {\n            overtimeActive = true;\n            room.setScoreLimit(Math.max(scores.red, scores.blue) + 1);\n            sendAnnouncement(\"⏳ NORMAL SÜRE BİTTİ (BERABERE)! MAÇ UZATMALARA GİTTİ!\", null, 0xFFD700, \"bold\", 2);\n            sendAnnouncement(\"🔥 ALTIN GOL KURALI: İlk golü atan maçı KAZANIR!\", null, 0xFF3333, \"bold\", 2);\n        }\n    }, 1000);\n\n    room.onTeamGoal = function(team) {\n        var scorer = lastBallKicker;\n        var assist = secondLastBallKicker;\n        var teamName = team === 1 ? \"🔴 Kırmızı\" : \"🔵 Mavi\";\n        var conceedingTeam = team === 1 ? 2 : 1;\n\n        var shotSpeedKmh = Math.round(lastBallSpeed * 12.5);\n        shotThreat = null;\n\n        if (scorer) {\n            var sStats = getStats(scorer);\n\n            if (scorer.team === team) {\n                sStats.goals++;\n                matchGoals[scorer.id] = (matchGoals[scorer.id] || 0) + 1;\n\n                var goalMsg = \"⚽ GOOOL! \" + scorer.name + \" (\" + teamName + \") fileleri deldi geçti!\";\n                if (assist && assist.team === team && assist.id !== scorer.id) {\n                    var aStats = getStats(assist);\n                    aStats.assists++;\n                    matchAssists[assist.id] = (matchAssists[assist.id] || 0) + 1;\n                    goalMsg += \" | Asist: 👟 \" + assist.name;\n                }\n                sendAnnouncement(goalMsg, null, 0xFFD700, \"bold\", 2);\n\n                if (shotSpeedKmh >= 70) {\n                    sendAnnouncement(\"🚀 FÜZE ŞUT! Top Hızı: \" + shotSpeedKmh + \" km/h! Ağlar alev aldı!\", null, 0xFF4500, \"bold\", 1);\n                }\n\n                if (matchGoals[scorer.id] === 3) {\n                    sendAnnouncement(\"🎩🎩🎩 HAT-TRICK! \" + scorer.name + \" sahada köfte gibi yoğurdu herkesi!\", null, 0xFACC15, \"bold\", 2);\n                } else if (matchGoals[scorer.id] === 4) {\n                    sendAnnouncement(\"💥💥💥 POKER! \" + scorer.name + \" 4. golünü attı, rakibi paramparça etti!\", null, 0xFF0055, \"bold\", 2);\n                }\n\n                sendArgo(react(\"goal\", { s: scorer.name }));\n\n                // 👑 Gol Atana Kral Kutlaması\n                try {\n                    room.setPlayerAvatar(scorer.id, \"👑\");\n                    room.setPlayerDiscProperties(scorer.id, { radius: 18, color: 0xFFD700 });\n\n                    addAnimTimeout(function() {\n                        try {\n                            room.setPlayerAvatar(scorer.id, \"🔥\");\n                            room.setPlayerDiscProperties(scorer.id, { radius: 17, color: 0xFF4500 });\n                        } catch(e) {}\n                    }, 600);\n\n                    addAnimTimeout(function() {\n                        try {\n                            room.setPlayerAvatar(scorer.id, \"⚡\");\n                            room.setPlayerDiscProperties(scorer.id, { radius: 16, color: 0x00E5FF });\n                        } catch(e) {}\n                    }, 1200);\n\n                    addAnimTimeout(function() {\n                        try {\n                            room.setPlayerAvatar(scorer.id, \"🐐\");\n                            room.setPlayerDiscProperties(scorer.id, { radius: 16, color: 0xFACC15 });\n                        } catch(e) {}\n                    }, 1800);\n\n                    addAnimTimeout(function() {\n                        try {\n                            room.setPlayerAvatar(scorer.id, null);\n                            room.setPlayerDiscProperties(scorer.id, { radius: 15, color: -1 });\n                        } catch(e) {}\n                    }, 2400);\n                } catch(e) {}\n\n                // 👟 Asist Yapana Özel Efekt\n                if (assist && assist.team === team && assist.id !== scorer.id) {\n                    try {\n                        room.setPlayerAvatar(assist.id, \"🎯\");\n                        room.setPlayerDiscProperties(assist.id, { radius: 16, color: 0x00FF7F });\n                        addAnimTimeout(function() {\n                            try { room.setPlayerAvatar(assist.id, \"👟\"); } catch(e) {}\n                        }, 900);\n                        addAnimTimeout(function() {\n                            try { room.setPlayerAvatar(assist.id, \"✨\"); } catch(e) {}\n                        }, 1700);\n                        addAnimTimeout(function() {\n                            try {\n                                room.setPlayerAvatar(assist.id, null);\n                                room.setPlayerDiscProperties(assist.id, { radius: 15, color: -1 });\n                            } catch(e) {}\n                        }, 2400);\n                    } catch(e) {}\n                }\n\n                // 💀 Yenilen Takım Yıkılış Efekti\n                try {\n                    var losers = room.getPlayerList().filter(p => p.team === conceedingTeam);\n                    var demoralizeAvatars = [\"💀\", \"🗿\", \"🤦‍♂️\", \"📉\", \"🤡\"];\n                    losers.forEach(function(lp) {\n                        var chosen = demoralizeAvatars[Math.floor(Math.random() * demoralizeAvatars.length)];\n                        room.setPlayerAvatar(lp.id, chosen);\n                        room.setPlayerDiscProperties(lp.id, { radius: 12 });\n                    });\n                    addAnimTimeout(function() {\n                        try {\n                            losers.forEach(function(lp) {\n                                room.setPlayerAvatar(lp.id, null);\n                                room.setPlayerDiscProperties(lp.id, { radius: 15 });\n                            });\n                        } catch(e) {}\n                    }, 1800);\n                } catch(e) {}\n\n                // 🎆 Top Strobe Kutlaması\n                var strobeColors = [0xFFD700, 0xFF0055, 0x00FFFF, 0xFF4500, 0x00FF7F];\n                var sIdx = 0;\n                addAnimInterval(function() {\n                    try {\n                        room.setDiscProperties(0, { color: strobeColors[sIdx % strobeColors.length] });\n                        sIdx++;\n                    } catch(e) {}\n                }, 130);\n\n            } else {\n                // Kendi Kalesine Gol\n                sStats.ownGoals++;\n                matchOwnGoals[scorer.id] = (matchOwnGoals[scorer.id] || 0) + 1;\n                sendAnnouncement(\"🤦‍♂️ KENDİ KALESİNE! \" + scorer.name + \" (\" + teamName + \") sıçtı batırdı!\", null, 0xFF3333, \"italic\", 2);\n                sendArgo(react(\"ownGoal\", { s: scorer.name }));\n\n                try {\n                    room.setPlayerAvatar(scorer.id, \"💩\");\n                    room.setPlayerDiscProperties(scorer.id, { damping: 0.88 });\n                    addAnimTimeout(function() {\n                        try { room.setPlayerAvatar(scorer.id, \"🤡\"); } catch(e) {}\n                    }, 1000);\n                    addAnimTimeout(function() {\n                        try { room.setPlayerAvatar(scorer.id, \"🙈\"); } catch(e) {}\n                    }, 1800);\n                    addAnimTimeout(function() {\n                        try {\n                            room.setPlayerAvatar(scorer.id, null);\n                            room.setPlayerDiscProperties(scorer.id, { damping: 0.96 });\n                        } catch(e) {}\n                    }, 2600);\n                } catch(e) {}\n            }\n        }\n\n        lastBallKicker = null;\n        secondLastBallKicker = null;\n        resetBallTracking();\n    };\n\n    room.onTeamVictory = function(scores) {\n        var winTeam = scores.red > scores.blue ? 1 : 2;\n        var loseTeam = winTeam === 1 ? 2 : 1;\n        var winColor = winTeam === 1 ? \"🔴 Kırmızı\" : \"🔵 Mavi\";\n\n        if (lastWinnerTeam === winTeam) {\n            currentStreak++;\n        } else {\n            currentStreak = 1;\n            lastWinnerTeam = winTeam;\n        }\n\n        sendAnnouncement(\"🏆 MAÇ BİTTİ! Kazanan: \" + winColor + \" (\" + scores.red + \" - \" + scores.blue + \")\", null, 0x00FF7F, \"bold\", 2);\n        sendAnnouncement(\"🔥 \" + winColor + \" TAKIMI \" + currentStreak + \" MAÇTIR BİLEK BÜKMÜYOR! (Win Streak: \" + currentStreak + \")\", null, 0xFACC15, \"bold\", 1);\n        sendArgo(react(\"win\"));\n\n        var activePlayers = room.getPlayerList().filter(p => p.id !== 0 && (p.team === 1 || p.team === 2));\n        activePlayers.forEach(function(p) {\n            var st = getStats(p);\n            st.matches++;\n            if (p.team === winTeam) {\n                st.wins++;\n                st.streak = (st.streak || 0) + 1;\n                if (st.streak > (st.bestStreak || 0)) st.bestStreak = st.streak;\n            } else {\n                st.losses++;\n                st.streak = 0;\n            }\n        });\n\n        // MVP Hesabı\n        var highestMvpScore = -999;\n        var matchMvpPlayer = null;\n        activePlayers.forEach(function(p) {\n            var g = matchGoals[p.id] || 0;\n            var a = matchAssists[p.id] || 0;\n            var og = matchOwnGoals[p.id] || 0;\n            var score = (g * 3) + (a * 2) - (og * 3);\n            if (p.team === winTeam) score += 2;\n            if (score > highestMvpScore) {\n                highestMvpScore = score;\n                matchMvpPlayer = p;\n            }\n        });\n\n        if (matchMvpPlayer && highestMvpScore > 0) {\n            var mSt = getStats(matchMvpPlayer);\n            mSt.mvp = (mSt.mvp || 0) + 1;\n            var gCount = matchGoals[matchMvpPlayer.id] || 0;\n            var aCount = matchAssists[matchMvpPlayer.id] || 0;\n            sendAnnouncement(\"🌟 MAÇIN YILDIZI (MVP): \" + matchMvpPlayer.name + \" (\" + gCount + \" Gol, \" + aCount + \" Asist) — Sahayı domine etti!\", null, 0xFFD700, \"bold\", 2);\n        }\n\n        // Kazanan Takım Kutlama Animasyonu\n        var winners = room.getPlayerList().filter(p => p.team === winTeam);\n        winners.forEach(function(wp) {\n            try {\n                room.setPlayerAvatar(wp.id, \"🏆\");\n                room.setPlayerDiscProperties(wp.id, { color: 0xFFD700 });\n            } catch(e) {}\n        });\n\n        addAnimTimeout(function() {\n            winners.forEach(function(wp) {\n                try { room.setPlayerAvatar(wp.id, \"🥇\"); } catch(e) {}\n            });\n        }, 900);\n\n        addAnimTimeout(function() {\n            winners.forEach(function(wp) {\n                try { room.setPlayerAvatar(wp.id, \"🍾\"); } catch(e) {}\n            });\n        }, 1700);\n\n        addAnimTimeout(function() {\n            winners.forEach(function(wp) {\n                try {\n                    room.setPlayerAvatar(wp.id, null);\n                    room.setPlayerDiscProperties(wp.id, { color: -1 });\n                } catch(e) {}\n            });\n        }, 2600);\n\n        // Kazanan Sahada Kalır (Winner Stays) Rotasyonu\n        setTimeout(function() {\n            var specs = room.getPlayerList().filter(p => p.team === 0 && p.id !== 0 && !afkList.has(p.id));\n            var losers = room.getPlayerList().filter(p => p.team === loseTeam);\n\n            losers.forEach(p => room.setPlayerTeam(p.id, 0));\n\n            specs.forEach(p => {\n                var curLoseCount = room.getPlayerList().filter(x => x.team === loseTeam).length;\n                var winCount = room.getPlayerList().filter(x => x.team === winTeam).length;\n                if (curLoseCount < winCount) {\n                    room.setPlayerTeam(p.id, loseTeam);\n                }\n            });\n\n            autoBalanceTeams();\n        }, 3500);\n    };\n\n    room.onGameStart = function() {\n        gameActive = true;\n        field = null;\n        resetBallTracking();\n        overtimeActive = false;\n        matchGoals = {};\n        matchAssists = {};\n        matchOwnGoals = {};\n        clearAllAnimations();\n\n        sendAnnouncement(\"🔴 [ 3 ] Hazır ol...\", null, 0xFF3333, \"bold\", 1);\n        addAnimTimeout(function() {\n            sendAnnouncement(\"🟡 [ 2 ] Yerini al...\", null, 0xFACC15, \"bold\", 1);\n        }, 700);\n        addAnimTimeout(function() {\n            sendAnnouncement(\"🟢 [ 1 ] Başlıyor!\", null, 0x00FF7F, \"bold\", 1);\n        }, 1400);\n        addAnimTimeout(function() {\n            sendAnnouncement(\"🥩 KÖFTECİ YUSUF FUTSAL BAŞLADI! VURDUĞUNUZ GOL OLSUN!\", null, 0x00E5FF, \"bold\", 2);\n        }, 2000);\n    };\n\n    room.onGameStop = function() {\n        gameActive = false;\n        overtimeActive = false;\n        clearAllAnimations();\n    };\n\n    room.onPlayerChat = function(player, message) {\n        var text = message.trim();\n        if (mutedPlayers.has(player.id)) {\n            sendError(\"Susturuldunuz amk, mesaj gönderemezsiniz!\", player.id);\n            return false;\n        }\n\n        if (text.startsWith(\"!\")) {\n            var parts = text.slice(1).split(\" \");\n            var cmd = parts[0].toLowerCase();\n            var args = parts.slice(1);\n            var rest = args.join(\" \");\n\n            if (cmd === \"yardim\" || cmd === \"help\" || cmd === \"komutlar\") {\n                sendInfo(\"🥩 --- KÖFTECİ YUSUF FUTSAL KOMUTLARI --- 🥩\", player.id);\n                sendInfo(\"🎮 !stats / !istatistik: Kişisel istatistiklerin ve unvanın\", player.id);\n                sendInfo(\"🎮 !stats <isim>: Başka oyuncunun istatistikleri\", player.id);\n                sendInfo(\"🏆 !top / !siralama: En çok gol atan ve kazanan ilk 3 müşteri\", player.id);\n                sendInfo(\"🔥 !streak: Güncel galibiyet serisi\", player.id);\n                sendInfo(\"💤 !afk: AFK modunu aç / kapat\", player.id);\n                sendInfo(\"👋 !bb: Sunucudan ayrılma mesajı\", player.id);\n                sendInfo(\"🔑 !admin <şifre>: Yönetici yetkisi al\", player.id);\n                if (player.admin) {\n                    sendInfo(\"🛡️ ADMIN: !harita <1-5>, !swap, !lock, !unlock, !reset, !kick <id>, !ban <id>, !karaekle, !mute, !unmute, !duyuru <mesaj>\", player.id);\n                }\n                return false;\n            }\n\n            if (cmd === \"stats\" || cmd === \"istatistik\") {\n                var target = player;\n                if (args.length > 0) {\n                    var searchName = rest.toLowerCase();\n                    var found = room.getPlayerList().find(p => p.name.toLowerCase().includes(searchName));\n                    if (found) target = found;\n                }\n                var st = getStats(target);\n                var rank = getRank(st);\n                var winrate = Math.round((st.wins / Math.max(1, st.matches)) * 100) + \"%\";\n                sendInfo(\"📊 [\" + st.name + \"] Unvan: \" + rank + \" | Gol: \" + st.goals + \" | Asist: \" + st.assists + \" | K.Kale: \" + st.ownGoals + \" | Galibiyet: \" + st.wins + \"/\" + st.matches + \" (\" + winrate + \") | Seri: \" + (st.streak || 0) + \" | MVP: \" + (st.mvp || 0), player.id);\n                return false;\n            }\n\n            if (cmd === \"top\" || cmd === \"siralama\" || cmd === \"liderler\") {\n                var allStats = Object.values(playerStats);\n                if (allStats.length === 0) {\n                    sendInfo(\"Henüz kaydedilmiş istatistik yok.\", player.id);\n                    return false;\n                }\n                var topScorers = [...allStats].sort((a, b) => b.goals - a.goals).slice(0, 3);\n                var topWinners = [...allStats].sort((a, b) => b.wins - a.wins).slice(0, 3);\n\n                sendInfo(\"⚽ EN ÇOK GOL ATAN KASAPLAR:\", player.id);\n                topScorers.forEach((s, idx) => {\n                    sendInfo((idx + 1) + \". \" + s.name + \" (\" + s.goals + \" Gol)\", player.id);\n                });\n                sendInfo(\"🏆 EN ÇOK KAZANAN KRALLAR:\", player.id);\n                topWinners.forEach((s, idx) => {\n                    sendInfo((idx + 1) + \". \" + s.name + \" (\" + s.wins + \" Galibiyet)\", player.id);\n                });\n                return false;\n            }\n\n            if (cmd === \"streak\" || cmd === \"seri\") {\n                var winColor = lastWinnerTeam === 1 ? \"🔴 Kırmızı\" : (lastWinnerTeam === 2 ? \"🔵 Mavi\" : \"Yok\");\n                sendInfo(\"🔥 Aktif Galibiyet Serisi: \" + winColor + \" (\" + currentStreak + \" maç)\", player.id);\n                return false;\n            }\n\n            if (cmd === \"afk\") {\n                if (afkList.has(player.id)) {\n                    afkList.delete(player.id);\n                    sendSuccess(\"AFK modundan çıktın! Sıraya alındın.\", player.id);\n                    autoBalanceTeams();\n                } else {\n                    afkList.add(player.id);\n                    room.setPlayerTeam(player.id, 0);\n                    sendInfo(player.name + \" AFK moduna geçti, izleyiciye çekildi.\", null);\n                    autoBalanceTeams();\n                }\n                return false;\n            }\n\n            if (cmd === \"bb\" || cmd === \"bye\") {\n                sendAnnouncement(\"👋 \" + player.name + \" köftesini yedi ayrılıyor, eyvallah!\", null, 0x00E5FF, \"italic\", 1);\n                return false;\n            }\n\n            if (cmd === \"admin\") {\n                if (args[0] === ADMIN_PASSWORD) {\n                    room.setPlayerAdmin(player.id, true);\n                    admins.add(player.id);\n                    sendSuccess(\"Admin yetkisi başarıyla verildi taşşana kurban!\", player.id);\n                } else {\n                    sendError(\"Hatalı şifre siktir git!\", player.id);\n                }\n                return false;\n            }\n\n            // ADMIN KOMUTLARI\n            if (player.admin) {\n                if (cmd === \"harita\") {\n                    var tier = parseInt(args[0]);\n                    if (tier >= 1 && tier <= 5) {\n                        updateStadiumByPlayerCount(tier);\n                        room.startGame();\n                        sendSuccess(\"Harita \" + tier + \"v\" + tier + \" olarak ayarlandı.\", player.id);\n                    } else {\n                        sendError(\"Kullanım: !harita <1-5>\", player.id);\n                    }\n                } else if (cmd === \"swap\") {\n                    var red = room.getPlayerList().filter(p => p.team === 1);\n                    var blue = room.getPlayerList().filter(p => p.team === 2);\n                    red.forEach(p => room.setPlayerTeam(p.id, 2));\n                    blue.forEach(p => room.setPlayerTeam(p.id, 1));\n                    sendSuccess(\"Takımlar yer değiştirildi!\", null);\n                } else if (cmd === \"lock\") {\n                    isTeamsLocked = true;\n                    sendSuccess(\"Takım girişleri kilitlendi.\", null);\n                } else if (cmd === \"unlock\") {\n                    isTeamsLocked = false;\n                    sendSuccess(\"Takım giriş kilitleri açıldı.\", null);\n                    autoBalanceTeams();\n                } else if (cmd === \"reset\") {\n                    room.stopGame();\n                    room.startGame();\n                    sendSuccess(\"Maç yeniden başlatıldı.\", null);\n                } else if (cmd === \"kick\") {\n                    var targetId = parseInt(args[0]);\n                    var reason = args.slice(1).join(\" \") || \"Yönetici tarafından atıldınız.\";\n                    var t = room.getPlayer(targetId);\n                    if (t) room.kickPlayer(t.id, reason, false);\n                } else if (cmd === \"ban\") {\n                    var targetId = parseInt(args[0]);\n                    var reason = args.slice(1).join(\" \") || \"Yönetici tarafından banlandınız amk.\";\n                    var t = room.getPlayer(targetId);\n                    if (t) {\n                        if (t.auth) blacklist.add(t.auth);\n                        blacklist.add(t.name.toLowerCase());\n                        room.kickPlayer(t.id, reason, true);\n                    }\n                } else if (cmd === \"karaekle\") {\n                    var targetStr = args[0];\n                    if (targetStr) {\n                        blacklist.add(targetStr.toLowerCase());\n                        sendSuccess(targetStr + \" kara listeye gömüldü.\", player.id);\n                    }\n                } else if (cmd === \"karasil\") {\n                    var targetStr = args[0];\n                    if (targetStr) {\n                        blacklist.delete(targetStr.toLowerCase());\n                        sendSuccess(targetStr + \" kara listeden silindi.\", player.id);\n                    }\n                } else if (cmd === \"mute\") {\n                    var targetId = parseInt(args[0]);\n                    var t = room.getPlayer(targetId);\n                    if (t) {\n                        mutedPlayers.add(t.id);\n                        sendSuccess(t.name + \" susturuldu.\", player.id);\n                    }\n                } else if (cmd === \"unmute\") {\n                    var targetId = parseInt(args[0]);\n                    mutedPlayers.delete(targetId);\n                    sendSuccess(\"Susturma kaldırıldı.\", player.id);\n                } else if (cmd === \"duyuru\") {\n                    sendAnnouncement(\"📢 [KÖFTECİ YUSUF DUYURU] \" + rest, null, 0xFFD700, \"bold\", 2);\n                }\n                return false;\n            }\n            return false;\n        }\n        return true;\n    };\n})();\n"
-def main():
-    print("=" * 65)
-    print("🥩 KÖFTECİ YUSUF FUTSAL - %100 DANA ETİ GARANTİLİ HOST 🥩")
-    print("=" * 65)
-
-    browser = find_browser()
-    if not browser:
-        print("\n" + "=" * 65)
-        print("❌ HATA: Sistemde Chromium, Google Chrome veya Edge bulunamadı!")
-        print("=" * 65)
+        logf = open(self.log_path, "w", encoding="utf-8", errors="replace")
+        kwargs = {"stdout": logf, "stderr": logf, "stdin": subprocess.DEVNULL}
         if sys.platform == "win32":
-            print("💡 Windows Çözümü:")
-            print("1. Google Chrome, Microsoft Edge veya Brave kurulu olduğundan emin olun.")
-            print("2. Eğer tarayıcınız farklı bir dizindeyse, komut isteminde belirtebilirsiniz:")
-            print('   set CHROME_PATH="C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"')
-            print("   python start_server.py")
-        elif "/data/data/com.termux" in os.environ.get("PREFIX", "") or os.path.exists("/data/data/com.termux"):
-            print("💡 Termux Çözümü: Chromium tarayıcısını yüklemek için:")
-            print("   pkg update && pkg install chromium")
-        else:
-            print("💡 Linux Çözümü:")
-            print("   Ubuntu/Debian: sudo apt update && sudo apt install -y chromium-browser veya google-chrome-stable")
-            print("   Arch: sudo pacman -S chromium")
-            print("   Fedora: sudo dnf install chromium")
-        return
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        self.proc = subprocess.Popen(args, **kwargs)
 
-    print(f"✅ Tarayıcı Bulundu: {browser}")
+        # Windows'ta chrome.exe bazen başka bir süreç başlatıp 0 koduyla çıkar.
+        # Bu yüzden çıkış koduna değil, DevTools portunun açılmasına bakıyoruz.
+        port_file = os.path.join(self.profile, "DevToolsActivePort")
+        deadline = time.time() + timeout
+        exited_at = None
+        while time.time() < deadline:
+            if os.path.isfile(port_file):
+                try:
+                    with open(port_file, "r") as f:
+                        first = f.readline().strip()
+                    if first.isdigit():
+                        port = int(first)
+                        urllib.request.urlopen("http://127.0.0.1:%d/json/version" % port, timeout=2).read()
+                        self.port = port
+                        return True
+                except Exception:
+                    pass
+            if self.proc.poll() is not None and exited_at is None:
+                exited_at = time.time()
+            if exited_at and time.time() - exited_at > 8:
+                break  # süreç öldü ve kimse portu açmadı
+            time.sleep(0.25)
+        return False
 
-    # 1. Token Kontrolü (Argüman, Ortam Değişkeni veya Kullanıcı Girişi)
-    token = None
-    if len(sys.argv) > 1 and len(sys.argv[1].strip()) > 15:
-        token = sys.argv[1].strip()
-    elif os.environ.get("HAXBALL_TOKEN"):
-        token = os.environ.get("HAXBALL_TOKEN").strip()
-
-    if not token:
-        print("\n" + "-" * 65)
-        print("🔑 HAXBALL HEADLESS TOKEN GEREKİYOR")
-        print("-" * 65)
-        print("1. Tarayıcınızda açın: https://www.haxball.com/headlesstoken")
-        print("2. 'Ben robot değilim' onayını tamamlayıp tokeni alın.")
-        
-        # Tarayıcıda token sayfasını otomatik açmayı dene
-        opened = False
+    def log_tail(self, n=6):
         try:
-            opened = webbrowser.open("https://www.haxball.com/headlesstoken")
+            with open(self.log_path, "r", encoding="utf-8", errors="replace") as f:
+                lines = [l.rstrip() for l in f if l.strip()]
+            return lines[-n:]
         except Exception:
-            pass
-        if not opened and shutil.which("termux-open-url"):
+            return []
+
+    def alive(self):
+        if self.port is None:
+            return False
+        try:
+            urllib.request.urlopen("http://127.0.0.1:%d/json/version" % self.port, timeout=2).read()
+            return True
+        except Exception:
+            return False
+
+    def stop(self):
+        if self.port:
             try:
-                subprocess.run(["termux-open-url", "https://www.haxball.com/headlesstoken"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                opened = True
+                ws = CDP.connect_browser(self.port)
+                ws.send("Browser.close")
+                ws.close()
             except Exception:
                 pass
-        if opened:
-            print("🌐 (Tarayıcınızda token sayfası otomatik olarak açıldı!)")
+        if self.proc:
+            try:
+                if sys.platform == "win32":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                else:
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+            except Exception:
+                pass
+        time.sleep(0.5)
+        shutil.rmtree(self.profile, ignore_errors=True)
 
+
+def launch_any_browser(browsers):
+    modes = ["headless-new", "headless-old", "window"]
+    if IS_TERMUX:
+        modes = ["headless-old", "headless-new"]
+    for mode in modes:
+        for path in browsers:
+            name = os.path.basename(path)
+            log("   ↳ Deneniyor: %s (%s)" % (path, mode))
+            b = Browser(path, mode)
+            if b.start():
+                log("   ✅ Açıldı: %s [%s] (DevTools port %d)" % (name, mode, b.port))
+                return b
+            tail = b.log_tail()
+            log("   ⚠️  %s açılamadı.%s" % (name, (" Son çıktı: " + " | ".join(tail)[-300:]) if tail else ""))
+            b.stop()
+    return None
+
+
+# =============================================================================
+# 🔌 MİNİ CDP (Chrome DevTools Protocol) İSTEMCİSİ — sadece standart kütüphane
+# =============================================================================
+class CDPClosed(Exception):
+    pass
+
+
+class CDP:
+    def __init__(self, sock):
+        self.sock = sock
+        self.next_id = 1
+        self.events = []
+
+    @staticmethod
+    def _handshake(port, path):
+        s = socket.create_connection(("127.0.0.1", port), timeout=10)
+        key = "dGhlIHNhbXBsZSBub25jZQ=="
+        req = ("GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+               "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n") % (path, port, key)
+        s.sendall(req.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(1)
+            if not chunk:
+                raise CDPClosed("handshake")
+            buf += chunk
+        if b" 101 " not in buf.split(b"\r\n", 1)[0]:
+            raise CDPClosed("handshake reddedildi: " + buf.split(b"\r\n", 1)[0].decode(errors="replace"))
+        s.settimeout(None)
+        return CDP(s)
+
+    @staticmethod
+    def connect_url(port, ws_url):
+        return CDP._handshake(port, "/" + ws_url.split("/", 3)[3])
+
+    @staticmethod
+    def connect_browser(port):
+        info = json.loads(urllib.request.urlopen("http://127.0.0.1:%d/json/version" % port, timeout=3).read().decode())
+        return CDP.connect_url(port, info["webSocketDebuggerUrl"])
+
+    def _recv_exact(self, n):
+        data = b""
+        while len(data) < n:
+            chunk = self.sock.recv(n - len(data))
+            if not chunk:
+                raise CDPClosed("bağlantı kapandı")
+            data += chunk
+        return data
+
+    def _send_frame(self, payload, opcode=0x1):
+        data = payload if isinstance(payload, bytes) else payload.encode("utf-8")
+        header = bytearray([0x80 | opcode])
+        n = len(data)
+        if n <= 125:
+            header.append(0x80 | n)
+        elif n <= 65535:
+            header.append(0x80 | 126)
+            header += struct.pack(">H", n)
+        else:
+            header.append(0x80 | 127)
+            header += struct.pack(">Q", n)
+        mask = os.urandom(4)
+        header += mask
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+        self.sock.sendall(bytes(header) + masked)
+
+    def recv_message(self, timeout=None):
+        """Tam bir metin mesajı döndürür; timeout'ta None."""
+        self.sock.settimeout(timeout)
         try:
-            user_input = input("\n👉 Aldığınız Tokeni buraya yapıştırıp Enter'a basın: ").strip()
-            token = user_input.replace('"', '').replace("'", "")
+            parts = []
+            while True:
+                h = self._recv_exact(2)
+                fin, opcode = h[0] & 0x80, h[0] & 0x0F
+                length = h[1] & 0x7F
+                if length == 126:
+                    length = struct.unpack(">H", self._recv_exact(2))[0]
+                elif length == 127:
+                    length = struct.unpack(">Q", self._recv_exact(8))[0]
+                mask = self._recv_exact(4) if h[1] & 0x80 else None
+                data = self._recv_exact(length) if length else b""
+                if mask:
+                    data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+                if opcode == 0x8:
+                    raise CDPClosed("sunucu kapattı")
+                if opcode == 0x9:
+                    self._send_frame(data, 0xA)
+                    continue
+                if opcode == 0xA:
+                    continue
+                parts.append(data)
+                if fin:
+                    return b"".join(parts).decode("utf-8", errors="replace")
+                self.sock.settimeout(30)  # parçalı mesajın kalanı
+        except socket.timeout:
+            return None
+        except OSError as e:
+            raise CDPClosed(str(e))
+        finally:
+            try:
+                self.sock.settimeout(None)
+            except OSError:
+                pass
+
+    def send(self, method, params=None):
+        mid = self.next_id
+        self.next_id += 1
+        msg = {"id": mid, "method": method}
+        if params:
+            msg["params"] = params
+        try:
+            self._send_frame(json.dumps(msg))
+        except OSError as e:
+            raise CDPClosed(str(e))
+        return mid
+
+    def call(self, method, params=None, timeout=60):
+        mid = self.send(method, params)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            raw = self.recv_message(timeout=max(0.1, deadline - time.time()))
+            if raw is None:
+                continue
+            msg = json.loads(raw)
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    raise RuntimeError(msg["error"].get("message", str(msg["error"])))
+                return msg.get("result", {})
+            if "method" in msg:
+                self.events.append(msg)
+        raise TimeoutError(method)
+
+    def evaluate(self, expr, timeout=60):
+        res = self.call("Runtime.evaluate", {"expression": expr, "awaitPromise": True, "returnByValue": True}, timeout)
+        if "exceptionDetails" in res:
+            d = res["exceptionDetails"]
+            text = d.get("exception", {}).get("description") or d.get("text", "bilinmeyen hata")
+            raise RuntimeError(text)
+        return res.get("result", {}).get("value")
+
+    def close(self):
+        try:
+            self._send_frame(b"", 0x8)
+        except Exception:
+            pass
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+# =============================================================================
+# 💾 AYAR + İSTATİSTİK
+# =============================================================================
+def load_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except Exception as e:
+        log("⚠️  %s okunamadı (%s), varsayılan kullanılıyor." % (os.path.basename(path), e))
+        return default
+
+
+def save_stats(raw_json):
+    try:
+        data = json.loads(raw_json)
+        tmp = STATS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, STATS_FILE)
+    except Exception as e:
+        log("⚠️  İstatistik kaydedilemedi: %s" % e)
+
+
+# =============================================================================
+# 🔑 TOKEN
+# =============================================================================
+def ask_token(reason=None):
+    log("\n" + "-" * 65)
+    log("🔑 HAXBALL HEADLESS TOKEN GEREKİYOR" + (" (" + reason + ")" if reason else ""))
+    log("-" * 65)
+    log("1. Tarayıcınızda açın: " + TOKEN_URL)
+    log("2. 'Ben robot değilim' onayını tamamlayıp tokeni kopyalayın.")
+    log("   (Tokenler birkaç dakika içinde geçersiz olur, hemen yapıştırın!)")
+    opened = False
+    try:
+        opened = webbrowser.open(TOKEN_URL)
+    except Exception:
+        pass
+    if not opened and shutil.which("termux-open-url"):
+        try:
+            subprocess.run(["termux-open-url", TOKEN_URL], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            opened = True
+        except Exception:
+            pass
+    if opened:
+        log("🌐 (Token sayfası tarayıcınızda açıldı!)")
+    while True:
+        try:
+            raw = input("\n👉 Tokeni yapıştırıp Enter'a basın: ")
         except (KeyboardInterrupt, EOFError):
-            print("\nİptal edildi.")
-            return
+            return None
+        token = clean_token(raw)
+        if token:
+            return token
+        log("❌ Bu bir token gibi görünmüyor (thr1.... ile başlamalı). Tekrar deneyin.")
 
-    if not token or len(token) < 15:
-        print("❌ Hata: Geçerli bir token girilmedi!")
-        print("Kullanım: python3 start_server.py <TOKEN>")
-        return
 
-    print(f"\n✅ Token Kabul Edildi: {token[:16]}...")
+def clean_token(raw):
+    if not raw:
+        return None
+    t = raw.strip().strip('"').strip("'").strip()
+    # "Token obtained: thr1..." gibi kopyalamaları temizle
+    for part in t.replace(":", " ").split():
+        if part.startswith("thr1.") or len(part) > 25:
+            t = part
+            break
+    return t if len(t) >= 15 and " " not in t else None
 
-    port = find_available_port(9222)
-    user_data_dir = os.path.abspath(os.path.expanduser("~/.haxball_chrome_profile"))
-    os.makedirs(user_data_dir, exist_ok=True)
 
-    print("\n[1/2] Chromium Arka Planda Başlatılıyor...")
-    cmd = [
-        browser,
-        f"--remote-debugging-port={port}",
-        f"--user-data-dir={user_data_dir}",
-        "--no-sandbox",
-        "--headless=new",
-        "--disable-gpu",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--remote-allow-origins=*",
-        "--disable-features=WebRtcHideLocalIpsWithMdns",
-        "https://www.haxball.com/headless"
-    ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(2)
+# =============================================================================
+# 🏟️ ODA OTURUMU
+# =============================================================================
+INTERESTING = ("[KY]", "Oda Linki", "Room Link")
+NOISE = ("requestStorageAccess", "favicon", "ERR_BLOCKED_BY_CLIENT")
 
-    if proc.poll() is not None:
-        print(f"❌ Tarayıcı başlatılamadı! (Çıkış kodu: {proc.returncode})")
-        return
 
-    print("[2/2] Köfteci Yusuf Futsal Odası Kuruluyor...")
-    s = None
-    for attempt in range(25):
+def run_room(browser, token, bot_code, config):
+    """Bir oda oturumu çalıştırır. Dönüş: 'stop' | 'crash' | 'token' """
+    port = browser.port
+    # Sayfa hedefini bul / aç
+    target = None
+    for _ in range(20):
         try:
-            req = urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=2)
-            targets = json.loads(req.read().decode('utf-8'))
-            target = next((t for t in targets if "haxball.com" in t.get("url", "") and t.get("type") == "page"), None)
-            if not target:
-                target = next((t for t in targets if "headless" in t.get("url", "")), None)
-            if target and "webSocketDebuggerUrl" in target:
-                s = ws_connect(port, target["webSocketDebuggerUrl"])
+            targets = json.loads(urllib.request.urlopen("http://127.0.0.1:%d/json" % port, timeout=3).read().decode())
+            target = next((t for t in targets if t.get("type") == "page" and "webSocketDebuggerUrl" in t), None)
+            if target:
                 break
         except Exception:
             pass
-        time.sleep(1)
+        time.sleep(0.5)
+    if not target:
+        log("❌ Tarayıcı sekmesi bulunamadı.")
+        return "crash"
 
-    if not s:
-        print("❌ Chromium bağlantısı kurulamadı!")
-        stop_process(proc)
-        return
+    cdp = CDP.connect_url(port, target["webSocketDebuggerUrl"])
+    try:
+        cdp.call("Runtime.enable")
+        cdp.call("Page.enable")
+        try:
+            cdp.call("Inspector.enable")
+        except Exception:
+            pass
+        cdp.events.clear()
+        log("🌐 HaxBall headless sayfası yükleniyor...")
+        cdp.call("Page.navigate", {"url": HEADLESS_URL})
 
-    bot_file = os.path.join(SCRIPT_DIR, "bot_script.js")
-    if os.path.exists(bot_file):
-        with open(bot_file, "r", encoding="utf-8") as f:
-            bot_code = f.read()
-    else:
-        bot_code = BOT_JS_TEMPLATE
+        hb_ready = False
+        for _ in range(60):
+            try:
+                if cdp.evaluate("typeof window.HBInit", timeout=10) == "function":
+                    hb_ready = True
+                    break
+            except RuntimeError:
+                pass
+            time.sleep(1)
+        if not hb_ready:
+            log("❌ HaxBall motoru (HBInit) 60 saniyede yüklenemedi. İnternet bağlantınızı kontrol edin.")
+            return "crash"
 
-    final_bot_js = re.sub(r'token:\s*["\'][^"\']*["\']', f'token: "{token}"', bot_code)
+        saved = load_json(STATS_FILE, {"stats": {}, "blacklist": []})
+        prelude = "window.__KY_TOKEN = %s; window.__KY_CONFIG = %s; window.__KY_SAVED = %s;" % (
+            json.dumps(token), json.dumps(config, ensure_ascii=False), json.dumps(saved, ensure_ascii=False))
+        cdp.evaluate(prelude)
+        log("⚡ Bot yükleniyor...")
+        try:
+            cdp.evaluate(bot_code, timeout=60)
+        except RuntimeError as e:
+            log("❌ Bot yüklenirken JavaScript hatası: %s" % e)
+            return "crash"
 
-    s.sendall(make_ws_frame(json.dumps({"id": 300, "method": "Runtime.enable"})))
-    time.sleep(0.5)
+        started = time.time()
+        link = None
+        warned = False
+        last_health = time.time()
+        while True:
+            if cdp.events:
+                msg = cdp.events.pop(0)
+            else:
+                raw = cdp.recv_message(timeout=1.0)
+                msg = json.loads(raw) if raw else None
 
-    print("⏳ HaxBall motoru bekleniyor (HBInit)...")
-    hb_ready = False
-    for attempt in range(30):
-        res = ws_eval(s, "typeof window.HBInit", 301 + attempt)
-        if res == "function":
-            hb_ready = True
-            break
-        time.sleep(1)
+            if msg:
+                method = msg.get("method")
+                params = msg.get("params", {})
+                if method == "Runtime.consoleAPICalled":
+                    texts = [str(a.get("value", a.get("description", ""))) for a in params.get("args", [])]
+                    text = " ".join(texts)
+                    if text.startswith("__KY_SAVE__"):
+                        save_stats(text[len("__KY_SAVE__"):])
+                    elif text.startswith("[KY] ROOM_LINK "):
+                        link = text.split(" ", 2)[2]
+                        log("\n" + "=" * 65)
+                        log("🚀 🥩 KÖFTECİ YUSUF ARENA YAYINDA!")
+                        log("🔗 Oda Linki: " + link)
+                        log("Odanın açık kalması için bu pencereyi KAPATMAYIN. Durdurmak: CTRL + C")
+                        log("=" * 65 + "\n")
+                    elif any(n in text for n in NOISE):
+                        pass
+                    elif params.get("type") in ("error", "assert"):
+                        log("[HATA] " + text[:500])
+                    elif params.get("type") == "warning":
+                        log("[UYARI] " + text[:300])
+                    elif any(k in text for k in INTERESTING):
+                        log(text[:500])
+                elif method == "Runtime.exceptionThrown":
+                    d = params.get("exceptionDetails", {})
+                    desc = d.get("exception", {}).get("description") or d.get("text", "")
+                    if not any(n in desc for n in NOISE):
+                        log("❌ JS İstisnası: " + desc[:500])
+                elif method in ("Inspector.targetCrashed", "Inspector.detached"):
+                    log("💥 Tarayıcı sekmesi çöktü!")
+                    return "crash"
 
-    if not hb_ready:
-        print("❌ HATA: HaxBall HBInit motoru zamanında yüklenemedi!")
-        stop_process(proc)
-        return
+            now = time.time()
+            if not link and not warned and now - started > 45:
+                warned = True
+                log("\n⚠️  45 saniyedir oda linki gelmedi. Token geçersiz ya da süresi dolmuş olabilir.")
+                return "token"
+            if now - last_health > 15:
+                last_health = now
+                try:
+                    ok = cdp.evaluate("!!window.__KY_ROOM", timeout=10)
+                    if not ok:
+                        log("⚠️  Sayfa yenilenmiş, bot kaybolmuş.")
+                        return "crash"
+                except (TimeoutError, RuntimeError):
+                    log("⚠️  Sayfa yanıt vermiyor.")
+                    return "crash"
+    finally:
+        # kapanmadan önce son istatistikleri al
+        try:
+            data = cdp.evaluate("window.__KY_SAVE_NOW ? window.__KY_SAVE_NOW() : null", timeout=3)
+            if data:
+                save_stats(data)
+        except BaseException:
+            pass
+        cdp.close()
 
-    print("⚡ Bot komut dosyası yükleniyor...")
-    ws_eval(s, final_bot_js, 400)
 
-    print("\n" + "=" * 65)
-    print("🚀 🥩 KÖFTECİ YUSUF FUTSAL SUNUCUNUZ YAYINDA!")
-    print("Odanın açık kalması için bu terminal penceresini KAPATMAYIN.")
-    print("Durdurmak için CTRL + C yapabilirsiniz.")
-    print("=" * 65 + "\n")
+def main():
+    log("=" * 65)
+    log("🥩 KÖFTECİ YUSUF ARENA - %100 DANA ETİ GARANTİLİ HOST 🥩")
+    log("=" * 65)
 
+    if not os.path.isfile(BOT_FILE):
+        log("❌ bot_script.js bulunamadı! Dosyaların hepsini aynı klasörde tutun: " + SCRIPT_DIR)
+        return 1
+    with open(BOT_FILE, "r", encoding="utf-8") as f:
+        bot_code = f.read()
+    config = load_json(CONFIG_FILE, {})
+    if config:
+        log("⚙️  config.json yüklendi.")
+
+    browsers = find_browsers()
+    if not browsers:
+        log("\n❌ HATA: Hiçbir Chromium tabanlı tarayıcı bulunamadı! (Chrome / Chromium / Edge / Brave)")
+        if sys.platform == "win32":
+            log("💡 Google Chrome veya Microsoft Edge kurun ya da yolu elle verin:")
+            log('   set CHROME_PATH=C:\\Yol\\chrome.exe')
+        elif IS_TERMUX:
+            log("💡 Termux: pkg install x11-repo && pkg install chromium")
+        else:
+            log("💡 Ubuntu/Debian: sudo apt install chromium   |   Arch: sudo pacman -S chromium")
+        return 1
+    log("🔍 Bulunan tarayıcılar:")
+    for b in browsers:
+        log("   • " + b)
+
+    token = None
+    if len(sys.argv) > 1:
+        token = clean_token(" ".join(sys.argv[1:]))
+    if not token and os.environ.get("HAXBALL_TOKEN"):
+        token = clean_token(os.environ["HAXBALL_TOKEN"])
+    if not token:
+        token = ask_token()
+        if not token:
+            log("İptal edildi.")
+            return 1
+    log("✅ Token alındı: %s..." % token[:16])
+
+    log("\n🧹 Eski oturumlar temizleniyor...")
+    cleanup_stale()
+
+    browser = None
+    crashes = 0
     try:
         while True:
-            msg = parse_ws_frame(s)
-            if not msg:
-                time.sleep(0.1)
-                continue
-            data = json.loads(msg)
-            method = data.get("method")
-            if method == "Runtime.consoleAPICalled":
-                params = data.get("params", {})
-                msg_type = params.get("type", "log")
-                args = params.get("args", [])
-                texts = [str(a.get("value", "")) for a in args]
-                full_text = " ".join(texts)
-                if msg_type in ["error", "warning"]:
-                    print(f"[{msg_type.upper()}] {full_text}")
-                elif any(kw in full_text for kw in ["Oda Linki", "🥩", "⚡", "Admin", "GOOOL", "MAÇ BİTTİ", "Harita", "DİREK", "http", "Room Link"]):
-                    print(full_text)
-            elif method == "Runtime.exceptionThrown":
-                details = data.get("params", {}).get("exceptionDetails", {})
-                print(f"❌ JS İstisnası: {details.get('text', '')}")
-    except KeyboardInterrupt:
-        print("\nSunucu kapatılıyor...")
-    finally:
-        if s:
+            if browser is None or not browser.alive():
+                if browser:
+                    browser.stop()
+                log("\n[1/2] Tarayıcı arka planda başlatılıyor...")
+                browser = launch_any_browser(browsers)
+                if not browser:
+                    log("\n❌ Hiçbir tarayıcı başlatılamadı!")
+                    log("💡 Çözüm önerileri:")
+                    log("   - Tüm Chrome pencerelerini kapatıp tekrar deneyin.")
+                    log("   - Antivirüs tarayıcıyı engelliyor olabilir.")
+                    log("   - CHROME_PATH ortam değişkeniyle başka bir tarayıcı gösterin.")
+                    return 1
+            log("[2/2] Oda kuruluyor...")
             try:
-                s.close()
-            except Exception:
-                pass
-        stop_process(proc)
-        print("Kapatıldı.")
+                result = run_room(browser, token, bot_code, config)
+            except CDPClosed:
+                result = "crash"
+            except Exception as e:
+                log("❌ Beklenmeyen hata: %r" % e)
+                result = "crash"
+
+            if result == "token":
+                token = ask_token("eskisi çalışmadı")
+                if not token:
+                    return 1
+                continue
+            if result == "crash":
+                crashes += 1
+                if crashes > 5:
+                    log("❌ Çok fazla çökme oldu, kapatılıyor.")
+                    return 1
+                log("🔁 Yeniden başlatılıyor (%d/5)... Not: aynı token tekrar kullanılamazsa yeni token istenecek." % crashes)
+                if browser:
+                    browser.stop()
+                browser = None
+                time.sleep(2)
+                continue
+            return 0
+    except KeyboardInterrupt:
+        log("\n🛑 Sunucu kapatılıyor...")
+        return 0
+    finally:
+        if browser:
+            browser.stop()
+        log("Kapatıldı. İstatistikler: " + STATS_FILE)
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main() or 0)

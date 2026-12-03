@@ -1,96 +1,87 @@
-# 🥩 Köfteci Yusuf Futsal Pro (%100 Dana Eti Garantili)
+# 🥩 Köfteci Yusuf Arena — Futsal Pro (%100 Dana Eti Garantili)
 
-**Köfteci Yusuf Futsal Pro**, modern HaxBall sunucuları için geliştirilmiş; dinamik harita ölçekleme (1v1 - 5v5), şov ve gol kutlama animasyonları, gerçek zamanlı şut hız radarı (km/h), direk titremesi, altın gol (uzatma), MVP ödülleri, "Kazanan Sahada Kalır" rotasyonu, AFK koruması ve **en ağır halısaha sövmeleri & racon sistemine** sahip profesyonel bir HaxBall Headless sunucu botudur.
-
----
-
-## 🌟 Öne Çıkan Özellikler
-
-- 🥩 **%100 Dana Eti & Köfteci Yusuf Teması**: Köfteci Yusuf ızgara unvanları (`🌱 Çırak`, `🍖 Izgaracı`, `🥩 Kasap`, `🔥 Usta Köfteci`, `👑 Köfte Kralı`, `🐐 Yusuf Reis`).
-- 🤬 **Ağır Halısaha Küfürleri & Racon**: Kaleciyi, defansı, direği ve kendi kalesine gol atanı yerin dibine sokan en ağır sokak ve halısaha replikleri!
-- 🏟️ **Dinamik 1v1 - 5v5 Harita Motoru**: Oyuncu sayısına göre orijinal UZY Futsal haritalarını otomatik seçer ve takımları dengeler (1v1'den 5v5'e pürüzsüz geçiş).
-- 👑 **Kral Kutlama Animasyonu**: Gol atan oyuncuya altın disk boyutu, disko aurası ve dönen kutlama emojileri (`👑` Kral Tacı -> `🔥` Alev -> `⚡` Şimşek -> `🐐` GOAT).
-- 🎯 **Asist Yıldızı**: Asist yapan oyuncuya özel yeşil ışık (`🎯` -> `👟` -> `✨`).
-- 💀 **Rakip Yıkılış Animasyonu**: Gol yiyen takım oyuncularına anlık demoralize ifadeleri (`💀`, `🗿`, `🤦‍♂️`, `📉`, `🤡`) ve küçülme efekti.
-- 🤦‍♂️ **Kendi Kalesine Utanç Modu**: Kendi kalesine atan oyuncuya sekmeli utanç ifadeleri (`💩` -> `🤡` -> `🙈`).
-- 🚀 **Füze Şut Radarı (km/h)**: Atılan golün ağlara giriş hızını hesaplayarak 70+ km/h şutlarda özel füze duyurusu geçer.
-- 💥 **Direk Titremesi ve Ses Efektleri**: Top direğe çarptığında top anlık kor kırmızısına döner, çarpma sesi çalar ve ağır direk sövmesi yapılır.
-- ⏳ **Altın Gol & Uzatmalar**: Normal süre berabere bittiğinde maç durmaz; anında "Altın Gol" moduna geçerek ilk golü atanın kazandığı heyecanlı uzatma başlar.
-- 🌟 **Maçın Yıldızı (MVP) & Hat-Trick**: Maç boyunca gol ve asistleri puanlayarak maç sonunda resmi MVP'yi taçlandırır; 3 golde Hat-Trick, 4 golde Poker patlatır.
-- 🏆 **Kazanan Sahada Kalır (Winner-Stays)**: Kazanan takım serisini korumak için sahada kalır, yenilen takım izleyiciye geçer ve sıradaki izleyiciler oyuna dahil olur (`!streak` serisi tutulur).
-- 💤 **Saha İçi AFK Koruması**: Sahada 18 saniye boyunca hareketsiz kalan oyuncu uyarılır, 24 saniyede otomatik izleyiciye çekilerek yerine sıradaki oyuncu alınır.
+HaxBall Headless için otomatik 1v1–5v5 futsal sunucusu: kendi çizilmiş arena haritaları, canlı spiker, konfeti / havai fişek / top izi animasyonları, kalıcı istatistik + ELO, kazanan kalır sıra sistemi ve en ağır halısaha racon sistemi.
 
 ---
 
-## 🚀 Başlatma Rehberi (Windows, Linux & Termux)
+## 🚀 Başlatma
 
-### 🪟 Windows'ta Başlatma
-Google Chrome, Microsoft Edge veya Brave tarayıcısının kurulu olması yeterlidir (Sistem tarafından otomatik tespit edilir).
+Bilgisayarda **Google Chrome, Chromium, Microsoft Edge, Brave veya Vivaldi**'den herhangi biri olması yeterli. Bot ne bulursa onu kullanır; biri açılmazsa sıradakini dener.
 
-1. İster **`start_server.bat`** dosyasına çift tıklayın, ister Komut İstemi (CMD) / PowerShell üzerinden çalıştırın:
+### 🪟 Windows
+`start_server.bat` dosyasına çift tıklayın veya:
 ```cmd
 python start_server.py
 ```
-*(Token istediğinde tarayıcınızda token sayfası otomatik olarak açılır; 'Ben robot değilim' onayını yapıp aldığınız tokeni terminale yapıştırın ve Enter'a basın).*
-
-Veya tokeninizi doğrudan parametre olarak verebilirsiniz:
+Token sayfası tarayıcıda otomatik açılır. "Ben robot değilim"i geçip tokeni terminale yapıştırın. Tokeni direkt de verebilirsiniz:
 ```cmd
-python start_server.py <TOKENINIZ>
+python start_server.py thr1.XXXXXXXX
 ```
+> ⚠️ Tokenler birkaç dakika içinde geçersiz olur. Aldıktan hemen sonra kullanın. Oda linki 45 saniye içinde gelmezse bot yeni token ister.
 
----
-
-### 🐧 Termux & Linux'ta Başlatma
-
-#### 1. Yöntem: Python ile Otomatik Başlatma
+### 🐧 Linux / Termux / macOS
 ```bash
 python3 start_server.py
 ```
-Veya:
-```bash
-python3 start_server.py <BURAYA_TOKENINIZI_YAPISTIRIN>
+Termux: `pkg install x11-repo && pkg install chromium`
+
+### 🔧 Tarayıcıyı elle seçmek
+```cmd
+set CHROME_PATH=C:\Program Files\Google\Chrome\Application\chrome.exe
 ```
-*(Termux'ta Chromium yoksa `pkg update && pkg install chromium` komutu ile yükleyebilirsiniz).*
+
+### 🌐 Manuel (konsol) yöntemi
+[haxball.com/headless](https://www.haxball.com/headless) sayfasını açın, `bot_script.js` içindeki `BURAYA_ALDIĞINIZ_TOKENI_YAPIŞTIRIN` yerine tokeninizi yazın, F12 → Konsol'a tüm kodu yapıştırın.
 
 ---
 
-### 🌐 2. Yöntem: Manuel Tarayıcı Konsolu (Standalone)
-1. Tarayıcınızda [Haxball Headless](https://www.haxball.com/headless) sayfasını açın.
-2. [Haxball Token Al](https://www.haxball.com/headlesstoken) sayfasından tokeninizi alın.
-3. [bot_script.js](file:///home/antigravity/cnkzlyr/haxserver/bot_script.js) dosyasındaki `BURAYA_ALDIĞINIZ_TOKENI_YAPIŞTIRIN` yerine tokeninizi yapıştırın.
-4. Headless sekmesinde `F12` tuşuna basıp (veya İncele -> Konsol) tüm kodu yapıştırıp `Enter`'a basın.
+## ⚙️ Ayarlar
+`config.example.json` dosyasını `config.json` olarak kopyalayıp düzenleyin (oda adı, şifre, admin şifresi, skor/süre limiti, spiker/argo açık-kapalı, maksimum oyuncu).
+
+İstatistikler ve kara liste `stats.json` dosyasında tutulur, sunucu yeniden açıldığında kaldığı yerden devam eder.
+
+---
+
+## 🌟 Özellikler
+
+- 🏟️ **Köfteci Yusuf Arena haritaları (1v1–5v5)**: futsal ceza sahası yayları, penaltı noktaları, köşe yayları, takım renkli file dokulu kaleler, "KÖFTECİ YUSUF" / "HOŞGELDİN GÖT" LED reklam panoları, her boyut için diziliş (spawn) noktaları.
+- 🎙️ **Canlı Spiker**: maç açılışı, uzun paslar, top kapmalar, çalımlar, tehlikeli ataklar, şutlar, kurtarışlar, direkler, kıl payı kaçanlar, beraberlik/geri dönüş/fark açılması anlatımı, son 1 dakika ve son 10 saniye uyarıları, uzatma, maç sonu. Sessiz anlarda topa sahip olma ve şut istatistiği yorumları.
+- 🎆 **Animasyonlar**: golde ağların önünde takım renginde konfeti patlaması, top renk strobu, gol atana 👑→🔥→⚡→🐐 kutlaması, asist yapana 🎯, yiyen takıma 💀/🤡, kendi kalesine atana 💩. Hızlı şutlarda **kuyruklu top izi** ve **ateş rengine dönen top**. Maç sonunda **havai fişek gösterisi**, kazananlara 🏆 geçidi, MVP'ye ⭐.
+- 💥 **Gerçek direk algılama**: top direkten döner ve gol olmazsa "DİREK!" anonsu (gol olursa iptal).
+- 📊 **İstatistik + ELO**: gol, asist, kurtarış, kendi kalesine, galibiyet, seri, MVP, en sert şut (km/h), ELO puanı ve unvanlar (🌱 Çırak → 🐐 Yusuf Reis).
+- 📋 **Maç özeti**: topa sahip olma yüzdesi, isabetli/toplam şut.
+- 🔁 **Kazanan sahada kalır + adil sıra**: kaybeden takım sıranın sonuna geçer, izleyiciler sırayla girer. Maç ortasında gelen oyuncu eksik takımı tamamlar; harita büyütme maç arasında yapılır (maç bölünmez).
+- 🏃 **Isınma modu**: tek oyuncu varken top koşturur, ikinci oyuncu gelince gerçek maç başlar.
+- ⏳ **Altın gol uzatması**, 💤 **AFK koruması** (18 sn uyarı, 24 sn izleyiciye), 🔇 **flood koruması**.
+- 🛡️ **Stabilite**: tüm olaylar hata yakalayıcıyla sarılı, tarayıcı çökerse otomatik yeniden başlatma, her çalıştırmada temiz tarayıcı profili.
 
 ---
 
 ## 🎮 Komutlar
 
-### 👥 Müşteri (Oyuncu) Komutları:
 | Komut | Açıklama |
 |---|---|
-| `!yardim` / `!help` | Komut menüsünü gösterir |
-| `!stats` | Kişisel istatistiklerinizi ve kasap/köfte unvanınızı gösterir |
-| `!stats <isim>` | Başka bir oyuncunun istatistiklerini görüntüler |
-| `!top` / `!siralama` | En çok gol atan ve kazanan ilk 3 köfteciyi listeler |
-| `!streak` | Sahadaki takımın güncel galibiyet serisini gösterir |
-| `!afk` | AFK moduna geçer / sıradan çıkar |
-| `!bb` / `!bye` | Sunucudan güvenli ayrılma mesajı |
-| `!admin <şifre>` | Yönetici yetkisi alır (Varsayılan şifre: `kofteciyusuf123`) |
+| `!yardim` | Komut menüsü |
+| `!stats [isim]` | İstatistik, unvan, ELO |
+| `!top` | Gol kralları, en çok kazananlar, ELO liderleri |
+| `!elo` | ELO puanın |
+| `!skor` | Oynanan maçın skoru, topa sahip olma, şutlar |
+| `!streak` | Galibiyet serisi |
+| `!sira` | Sıradaki yerin |
+| `!afk` | AFK aç / kapat |
+| `!bb` | Vedalaşıp çık |
+| `!admin <şifre>` | Admin ol |
 
-### 🛡️ Yönetici (Admin) Komutları:
-| Komut | Açıklama |
-|---|---|
-| `!harita <1-5>` | Haritayı manuel olarak 1v1 - 5v5 tierine ayarlar |
-| `!swap` | Kırmızı ve Mavi takımların yerini değiştirir |
-| `!lock` / `!unlock` | Takım girişlerini kilitler / açar |
-| `!reset` | Maçı anında yeniden başlatır |
-| `!kick <id> [sebep]` | Belirtilen oyuncuyu sunucudan atar |
-| `!ban <id> [sebep]` | Belirtilen oyuncuyu kalıcı olarak banlar |
-| `!karaekle <auth/isim>` | Oyuncuyu kara listeye ekler |
-| `!karasil <auth/isim>` | Oyuncuyu kara listeden siler |
-| `!mute <id>` / `!unmute <id>` | Oyuncuyu susturur / susturmayı kaldırır |
-| `!duyuru <mesaj>` | Tüm odaya renkli ve sesli Köfteci Yusuf duyurusu geçer |
+**Admin:** `!harita <1-5>`, `!swap`, `!lock` / `!unlock` (otomatik takım dağıtımı), `!reset`, `!kick <id/isim>`, `!ban <id/isim>`, `!karaekle`, `!karasil`, `!mute`, `!unmute`, `!duyuru <mesaj>`, `!spiker [on/off]`, `!argo [on/off]`, `!kaydet`
 
 ---
+
+## 🛠️ Geliştirici
+Haritalar `tools/build_maps.py` ile üretilir (HaxBall sınırı: en fazla 255 vertex / 255 segment):
+```bash
+python tools/build_maps.py
+```
+Bu komut `scaled_maps.json` dosyasını ve `bot_script.js` içindeki `MAP_POOLS` satırını günceller.
 
 ## 📄 Lisans
 MIT License. %100 Hakiki Dana Eti Garantili.

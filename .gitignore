@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .haxball_chrome_profile/
 *.tmp
+stats.json
+stats.json.tmp
+config.json
