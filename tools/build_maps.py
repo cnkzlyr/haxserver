@@ -158,7 +158,7 @@ def text_width(s, scale):
     return (len(s) - 1) * ADV * scale + 4 * scale
 
 
-def build_tier(tier):
+def build_tier(tier, warmup=False):
     W, H, G, D, K = TIERS[tier]
     b = Builder()
     MX = W + D + 24          # oyuncu sınırı (x)
@@ -175,7 +175,7 @@ def build_tier(tier):
         b.seg((-W - D, y_mid + BOARD_H / 2 + 1), (W + D, y_mid + BOARD_H / 2 + 1), "deco", color=GOLD)
 
     scale = 1.7 + 0.3 * (tier - 1)
-    b.text("KÖFTECİ YUSUF", 0, -BOARD_Y, scale, GOLD)
+    b.text("ISINMA SAHASI" if warmup else "KÖFTECİ YUSUF", 0, -BOARD_Y, scale, GOLD)
     b.text("HOŞGELDİN GÖT", 0, BOARD_Y, scale, WHITE)
 
     # ---- Saha çizgileri ---------------------------------------------------------
@@ -191,6 +191,11 @@ def build_tier(tier):
     R = round(G * 1.55)  # ceza sahası yayı
     for side, col, dark in ((-1, RED, RED_DARK), (1, BLUE, BLUE_DARK)):
         gx = side * W
+        if warmup and side < 0:
+            # tek kale: sol taraf kapalı duvar
+            b.seg((gx, -H), (gx, H), "deco", color=RED)
+            b.seg((gx + 3, -H), (gx + 3, H), "deco", color=RED_DARK)
+            continue
         if side < 0:
             b.arc(gx, -G, R, -90, 0, color=LINE)
             b.seg((gx + R, -G), (gx + R, G), "deco", color=LINE)
@@ -233,12 +238,17 @@ def build_tier(tier):
             y += 15
 
     # ---- Top sınırları (fizik, görünmez: grass zemini zaten çiziyor) ----
-    b.seg((-W, -H), (W, -H), "ballArea")
+    # Yön önemli: pozitif bias, v0->v1 yönünün (-dy, dx) tarafına (saha DIŞINA) kalın duvar örer,
+    # böylece çok sert şutlar bile çizgiden geçemez, çizgiden seker.
+    b.seg((W, -H), (-W, -H), "ballArea")
     b.seg((-W, H), (W, H), "ballArea")
-    b.seg((-W, -H), (-W, -G), "ballArea")
-    b.seg((-W, G), (-W, H), "ballArea")
-    b.seg((W, -H), (W, -G), "ballArea")
-    b.seg((W, G), (W, H), "ballArea")
+    if warmup:
+        b.seg((-W, -H), (-W, H), "ballArea")
+    else:
+        b.seg((-W, -H), (-W, -G), "ballArea")
+        b.seg((-W, G), (-W, H), "ballArea")
+    b.seg((W, -G), (W, -H), "ballArea")
+    b.seg((W, H), (W, G), "ballArea")
 
     # ---- Santra bariyeri (klasik stadyumdaki gibi) ----
     b.seg((0, MY), (0, K), "kickOffBarrier")
@@ -264,7 +274,7 @@ def build_tier(tier):
     blue_spawns = [[-x, y] for x, y in red_spawns]
 
     stadium = {
-        "name": "🥩 Köfteci Yusuf Arena %dv%d" % (tier, tier),
+        "name": "🥩 Köfteci Yusuf Isınma (Tek Kale)" if warmup else "🥩 Köfteci Yusuf Arena %dv%d" % (tier, tier),
         "width": round(cam_w),
         "height": round(cam_h),
         "spawnDistance": round(W * 0.5),
@@ -277,7 +287,7 @@ def build_tier(tier):
         "traits": {
             "v": {"cMask": []},
             "deco": {"vis": True, "cMask": [], "cGroup": []},
-            "ballArea": {"vis": False, "bCoef": 1, "cMask": ["ball"], "bias": 10},
+            "ballArea": {"vis": False, "bCoef": 1, "cMask": ["ball"], "bias": 40},
             "net": {"vis": True, "bCoef": 0.1, "cMask": ["ball", "red", "blue"], "bias": 0},
             "kickOffBarrier": {"vis": False, "bCoef": 0.1, "cGroup": ["redKO", "blueKO"], "cMask": ["red", "blue"]},
             "post": {"radius": 5.5, "invMass": 0, "bCoef": 0.5, "cMask": ["all"], "cGroup": ["all"]},
@@ -286,8 +296,7 @@ def build_tier(tier):
         },
         "vertexes": b.vertexes,
         "segments": b.segments,
-        "goals": [
-            {"p0": [-W - 6, -G], "p1": [-W - 6, G], "team": "red"},
+        "goals": ([] if warmup else [{"p0": [-W - 6, -G], "p1": [-W - 6, G], "team": "red"}]) + [
             {"p0": [W + 6, -G], "p1": [W + 6, G], "team": "blue"},
         ],
         "discs": discs,
@@ -311,6 +320,7 @@ def build_tier(tier):
 
 def main():
     maps = {str(t): json.dumps(build_tier(t), ensure_ascii=False, separators=(",", ":")) for t in TIERS}
+    maps["w"] = json.dumps(build_tier(1, warmup=True), ensure_ascii=False, separators=(",", ":"))
     with open(os.path.join(ROOT, "scaled_maps.json"), "w", encoding="utf-8") as f:
         json.dump(maps, f, ensure_ascii=False, indent=1)
     bot_path = os.path.join(ROOT, "bot_script.js")
@@ -322,9 +332,9 @@ def main():
         raise SystemExit("bot_script.js içinde 'var MAP_POOLS = ...;' satırı bulunamadı")
     with open(bot_path, "w", encoding="utf-8") as f:
         f.write(new_src)
-    for t in TIERS:
-        d = json.loads(maps[str(t)])
-        print("tier %d: %d vertex, %d segment, %d disk" % (t, len(d["vertexes"]), len(d["segments"]), len(d["discs"])))
+    for t in maps:
+        d = json.loads(maps[t])
+        print("harita %s: %d vertex, %d segment, %d disk" % (t, len(d["vertexes"]), len(d["segments"]), len(d["discs"])))
 
 
 if __name__ == "__main__":
