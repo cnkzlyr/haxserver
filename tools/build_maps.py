@@ -251,10 +251,13 @@ def build_tier(tier, warmup=False):
     b.seg((W, H), (W, G), "ballArea")
 
     # ---- Santra bariyeri (klasik stadyumdaki gibi) ----
-    b.seg((0, MY), (0, K), "kickOffBarrier")
-    b.seg((0, K), (0, -K), "kickOffBarrier", curve=180, cGroup=["blueKO"])
-    b.seg((0, K), (0, -K), "kickOffBarrier", curve=-180, cGroup=["redKO"])
-    b.seg((0, -K), (0, -MY), "kickOffBarrier")
+    # Isınmada santra bariyeri yok: gol sonrası santra boş mavi takıma geçer,
+    # bariyer olsaydı tek oyuncu topa hiç dokunamazdı.
+    if not warmup:
+        b.seg((0, MY), (0, K), "kickOffBarrier")
+        b.seg((0, K), (0, -K), "kickOffBarrier", curve=180, cGroup=["blueKO"])
+        b.seg((0, K), (0, -K), "kickOffBarrier", curve=-180, cGroup=["redKO"])
+        b.seg((0, -K), (0, -MY), "kickOffBarrier")
 
     discs = [
         {"pos": [0, 0], "radius": 6.4, "invMass": 1.5, "bCoef": 0.4, "damping": 0.99,
